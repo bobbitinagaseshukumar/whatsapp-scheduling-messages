@@ -31,7 +31,7 @@ Maintain strictly isolated **Development**, **Staging (optional)**, and **Produc
 ## 3. Backend Deployment (Render)
 
 - **Root Directory:** _(leave blank / monorepo root so `npm ci` uses the root `package-lock.json`)_
-- **Build Command:** `npm ci && npm --workspace=backend run build`
+- **Build Command:** `npm ci --include=dev && npm --workspace=backend run build`
 - **Start Command:** `npm --workspace=backend run start` (`node dist/server.js` via root `render.yaml`) — **never** run `npm run dev` on Render
 - **Health Check Path:** `/api/v1/health`
 - **Readiness Endpoint:** `/api/v1/health/ready`
