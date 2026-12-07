@@ -1,7 +1,7 @@
 import { Pool, type PoolClient, type QueryResult } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { env } from '../src/config/env';
-import { queryDbAsUser, withUserTransaction } from '../src/database/pgPool';
+import { buildPgPoolSslConfig, queryDbAsUser, withUserTransaction } from '../src/database/pgPool';
 
 describe('pgPool transaction-local tenant RLS context helpers', () => {
   const originalDatabaseUrl = env.DATABASE_URL;
@@ -9,6 +9,27 @@ describe('pgPool transaction-local tenant RLS context helpers', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     (env as { DATABASE_URL?: string }).DATABASE_URL = originalDatabaseUrl;
+  });
+
+  it('builds Supabase-compatible SSL options in production unless DATABASE_SSL_CA or localhost is used', () => {
+    expect(
+      buildPgPoolSslConfig(
+        'postgresql://postgres.abc:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
+        'production',
+      ),
+    ).toEqual({ rejectUnauthorized: false });
+
+    expect(
+      buildPgPoolSslConfig(
+        'postgresql://postgres.abc:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
+        'production',
+        '---CA-CERT---',
+      ),
+    ).toEqual({ ca: '---CA-CERT---', rejectUnauthorized: true });
+
+    expect(buildPgPoolSslConfig('postgresql://user:pass@localhost:5432/test', 'production')).toBe(
+      undefined,
+    );
   });
 
   it('rejects non-UUID tenant identifiers before checking out a database connection', async () => {

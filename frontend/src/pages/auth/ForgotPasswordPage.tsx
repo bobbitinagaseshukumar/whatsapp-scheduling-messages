@@ -103,7 +103,7 @@ export function ForgotPasswordPage() {
           autoComplete="email"
           placeholder="jane@company.com"
           error={errors.email?.message}
-          {...registerLiveEmailField(register, trigger, clearErrors)}
+          {...registerLiveEmailField(register, trigger, clearErrors, Boolean(errors.email))}
         />
 
         <Button type="submit" size="lg" isLoading={isSubmitting} className="w-full">

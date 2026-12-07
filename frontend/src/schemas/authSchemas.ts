@@ -76,21 +76,24 @@ export type ForgotPasswordFormValues = z.infer<typeof forgotPasswordFormSchema>;
 export type ResetPasswordFormValues = z.infer<typeof resetPasswordFormSchema>;
 
 /**
- * Attaches live validation to an email field so malformed addresses highlight
- * immediately in red as the user types, while clearing errors if cleared before submit.
+ * Validates email once the user finishes entering it (on blur/submit), rather than
+ * showing red errors on the first keystroke; while an error is visible, typing clears
+ * it immediately once corrected.
  */
 export function registerLiveEmailField<TFieldValues extends { email: string }>(
   registerFn: UseFormRegister<TFieldValues>,
   triggerFn: UseFormTrigger<TFieldValues>,
   clearErrorsFn: UseFormClearErrors<TFieldValues>,
+  hasEmailError = false,
 ) {
   const emailField = 'email' as Path<TFieldValues>;
   return registerFn(emailField, {
     onChange: (event: { target: { value: string } }) => {
-      if (event.target.value.trim().length > 0) {
-        void triggerFn(emailField);
-      } else {
+      const trimmed = event.target.value.trim();
+      if (trimmed.length === 0) {
         clearErrorsFn(emailField);
+      } else if (hasEmailError) {
+        void triggerFn(emailField);
       }
     },
     onBlur: (event: { target: { value: string } }) => {

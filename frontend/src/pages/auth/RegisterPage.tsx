@@ -28,6 +28,7 @@ export function RegisterPage() {
   const [serverError, setServerError] = useState<string | null>(null);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+  const [isPasswordFocused, setIsPasswordFocused] = useState(false);
 
   usePageMeta({
     title: 'Create Account — WhatsApp Scheduler',
@@ -54,6 +55,7 @@ export function RegisterPage() {
   });
 
   const passwordValue = watch('password', '');
+  const passwordField = register('password');
 
   const onSubmit = async (values: RegisterFormValues) => {
     setServerError(null);
@@ -198,7 +200,7 @@ export function RegisterPage() {
             autoComplete="email"
             placeholder="jane@company.com"
             error={errors.email?.message}
-            {...registerLiveEmailField(register, trigger, clearErrors)}
+            {...registerLiveEmailField(register, trigger, clearErrors, Boolean(errors.email))}
           />
 
           <div className="space-y-2">
@@ -207,9 +209,17 @@ export function RegisterPage() {
               autoComplete="new-password"
               placeholder="Create a strong password"
               error={errors.password?.message}
-              {...register('password')}
+              {...passwordField}
+              onFocus={() => setIsPasswordFocused(true)}
+              onBlur={(event) => {
+                void passwordField.onBlur(event);
+                setIsPasswordFocused(false);
+              }}
             />
-            <PasswordStrengthIndicator password={passwordValue} />
+            <PasswordStrengthIndicator
+              password={passwordValue}
+              visible={isPasswordFocused || passwordValue.length > 0}
+            />
           </div>
 
           <PasswordInput

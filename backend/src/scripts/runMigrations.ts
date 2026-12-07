@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Pool, type PoolClient } from 'pg';
 import '../config/env';
+import { buildPgPoolSslConfig } from '../database/pgPool';
 
 const MIGRATIONS_ADVISORY_LOCK_KEY = 88421007;
 const MIGRATION_FILE_PATTERN = /^(\d{4})_[a-z0-9_]+\.sql$/i;
@@ -39,7 +40,15 @@ export interface MigrationRunSummary {
 }
 
 export function resolveDefaultMigrationsDir(): string {
-  return path.resolve(process.cwd(), '..', 'database', 'migrations');
+  const fromCwd = path.resolve(process.cwd(), '..', 'database', 'migrations');
+  if (fs.existsSync(fromCwd)) {
+    return fromCwd;
+  }
+  const fromRepoRootCwd = path.resolve(process.cwd(), 'database', 'migrations');
+  if (fs.existsSync(fromRepoRootCwd)) {
+    return fromRepoRootCwd;
+  }
+  return path.resolve(__dirname, '..', '..', '..', 'database', 'migrations');
 }
 
 export function discoverMigrationFiles(
@@ -581,6 +590,91 @@ export async function executeMigrationsWithPool(
   }
 }
 
+export async function ensureDatabaseSchemaReadyOnStartup(
+  clientPool: Pick<Pool, 'connect'>,
+  migrationsDir: string = resolveDefaultMigrationsDir(),
+): Promise<{
+  action: 'migrated' | 'applied_0009_fallback' | 'up_to_date';
+  appliedVersions: string[];
+}> {
+  const client = await clientPool.connect();
+  let schemaState: {
+    hasTracking: boolean;
+    hasUsersTable: boolean;
+    hasFirebaseUid: boolean;
+  };
+  try {
+    const res = await client.query<{
+      has_tracking: boolean;
+      has_users_table: boolean;
+      has_firebase_uid: boolean;
+    }>(`
+      SELECT
+        (to_regclass('public.app_schema_migrations') IS NOT NULL) AS has_tracking,
+        (to_regclass('public.users') IS NOT NULL) AS has_users_table,
+        EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'users'
+            AND column_name = 'firebase_uid'
+        ) AS has_firebase_uid
+    `);
+    schemaState = {
+      hasTracking: Boolean(res.rows[0]?.has_tracking),
+      hasUsersTable: Boolean(res.rows[0]?.has_users_table),
+      hasFirebaseUid: Boolean(res.rows[0]?.has_firebase_uid),
+    };
+  } finally {
+    client.release();
+  }
+
+  if (schemaState.hasTracking || !schemaState.hasUsersTable) {
+    const summary = await executeMigrationsWithPool({ clientPool, migrationsDir });
+    const appliedVersions = summary.steps
+      .filter((step) => step.status === 'applied')
+      .map((step) => step.version);
+    return {
+      action: appliedVersions.length > 0 ? 'migrated' : 'up_to_date',
+      appliedVersions,
+    };
+  }
+
+  if (schemaState.hasFirebaseUid) {
+    return { action: 'up_to_date', appliedVersions: [] };
+  }
+
+  // Fallback for databases bootstrapped manually without app_schema_migrations tracking:
+  // apply additive migration 0009 safely once if firebase_uid column is missing.
+  const files = discoverMigrationFiles(migrationsDir);
+  const migration0009 = files.find((f) => f.version === '0009');
+  if (!migration0009) {
+    return { action: 'up_to_date', appliedVersions: [] };
+  }
+
+  const upgradeClient = await clientPool.connect();
+  try {
+    await upgradeClient.query('SELECT pg_advisory_lock($1)', [MIGRATIONS_ADVISORY_LOCK_KEY]);
+    try {
+      await upgradeClient.query('BEGIN');
+      try {
+        await upgradeClient.query(migration0009.sql);
+        await verifyMigrationObjectsInTx(upgradeClient, '0009');
+        await upgradeClient.query('COMMIT');
+      } catch (err) {
+        await upgradeClient.query('ROLLBACK');
+        throw err;
+      }
+    } finally {
+      await upgradeClient.query('SELECT pg_advisory_unlock($1)', [MIGRATIONS_ADVISORY_LOCK_KEY]);
+    }
+  } finally {
+    upgradeClient.release();
+  }
+
+  return { action: 'applied_0009_fallback', appliedVersions: ['0009'] };
+}
+
 async function main(): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
@@ -591,9 +685,11 @@ async function main(): Promise<void> {
   const dryRunStatusOnly = process.argv.includes('--status');
   const pool = new Pool({
     connectionString: databaseUrl,
-    ssl: process.env.DATABASE_SSL_CA
-      ? { ca: process.env.DATABASE_SSL_CA, rejectUnauthorized: true }
-      : { rejectUnauthorized: false },
+    ssl: buildPgPoolSslConfig(
+      databaseUrl,
+      process.env.NODE_ENV ?? 'development',
+      process.env.DATABASE_SSL_CA,
+    ),
   });
 
   try {

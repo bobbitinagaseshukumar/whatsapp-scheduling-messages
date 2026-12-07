@@ -339,37 +339,39 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
     });
   });
 
-  it('displays progressive password requirements one step at a time until all rules pass', async () => {
+  it('shows progressive password requirements while typing with 8-character length last', async () => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/register');
     render(<App />);
 
     const passwordInput = screen.getByLabelText('Password');
 
-    expect(screen.getByText('At least 8 characters')).toBeInTheDocument();
+    // Hidden before interacting with password
     expect(screen.queryByText('One uppercase letter (A-Z)')).not.toBeInTheDocument();
 
-    await user.type(passwordInput, 'aaaaaaaa');
-    expect(screen.queryByText('At least 8 characters')).not.toBeInTheDocument();
+    // Focusing / typing reveals requirement #1: One uppercase letter (A-Z)
+    await user.click(passwordInput);
     expect(screen.getByText('One uppercase letter (A-Z)')).toBeInTheDocument();
-    expect(screen.queryByText('One lowercase letter (a-z)')).not.toBeInTheDocument();
+    expect(screen.queryByText('At least 8 characters')).not.toBeInTheDocument();
 
-    await user.clear(passwordInput);
-    await user.type(passwordInput, 'ABCDEFGH');
+    await user.type(passwordInput, 'A');
     expect(screen.getByText('One lowercase letter (a-z)')).toBeInTheDocument();
-    expect(screen.queryByText('One number (0-9)')).not.toBeInTheDocument();
 
-    await user.type(passwordInput, 'a');
+    await user.type(passwordInput, 'b');
     expect(screen.getByText('One number (0-9)')).toBeInTheDocument();
 
     await user.type(passwordInput, '1');
     expect(screen.getByText('One special character (!@#$...)')).toBeInTheDocument();
 
+    // 8-character requirement appears last after character classes pass
     await user.type(passwordInput, '!');
+    expect(screen.getByText('At least 8 characters')).toBeInTheDocument();
+
+    await user.type(passwordInput, '5678');
     expect(screen.getByText('All password requirements met')).toBeInTheDocument();
   });
 
-  it('renders Welcome back heading, places Google button at the bottom, removes Already registered clutter, and shows live red email errors', async () => {
+  it('renders Welcome back heading, places Google button at the bottom, removes Already registered clutter, and shows red email errors only after completing email entry', async () => {
     const user = userEvent.setup();
     mockedFirebaseClient.isConfigured.mockReturnValue(true);
     mockedFirebaseClient.signInWithGoogle.mockResolvedValue({
@@ -395,7 +397,7 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
 
     expect(shouldFallbackToLegacyPasswordLogin({ code: 'auth/operation-not-allowed' })).toBe(true);
 
-    // 1. Register page: no "Already registered?", Google button after Create Account, live red email feedback
+    // 1. Register page: no "Already registered?", Google button after Create Account, red email feedback after leaving field
     window.history.pushState({}, '', '/register');
     render(<App />);
 
@@ -411,6 +413,10 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
 
     const registerEmailInput = screen.getByLabelText('Email address');
     await user.type(registerEmailInput, 'wrong-email');
+    expect(screen.queryByText('Enter a valid email address')).not.toBeInTheDocument();
+
+    // Leaving the email field triggers validation if invalid
+    await user.tab();
     expect(await screen.findByText('Enter a valid email address')).toBeInTheDocument();
     expect(registerEmailInput).toHaveAttribute('aria-invalid', 'true');
 
@@ -420,7 +426,7 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
       expect(screen.queryByText('Enter a valid email address')).not.toBeInTheDocument();
     });
 
-    // 2. Login page: prominent "Welcome back", live red email check, Google button at bottom
+    // 2. Login page: prominent "Welcome back", on-blur red email validation, Google button at bottom
     cleanup();
     window.history.pushState({}, '', '/login');
     render(<App />);
@@ -434,6 +440,9 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
 
     const loginEmailInput = screen.getByLabelText('Email address');
     await user.type(loginEmailInput, 'bad@mail');
+    expect(screen.queryByText('Enter a valid email address')).not.toBeInTheDocument();
+
+    await user.tab();
     expect(await screen.findByText('Enter a valid email address')).toBeInTheDocument();
     expect(loginEmailInput).toHaveAttribute('aria-invalid', 'true');
 

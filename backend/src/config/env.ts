@@ -82,6 +82,7 @@ export const envSchema = z
     SUPABASE_SERVICE_ROLE_KEY: optionalNonEmptyString,
     SUPABASE_STORAGE_BUCKET: z.string().trim().min(1).default('whatsapp-media'),
     DATABASE_URL: optionalNonEmptyString,
+    DATABASE_SSL_CA: optionalNonEmptyString,
 
     // Firebase Authentication (Admin SDK + Optional Identity Toolkit REST check)
     FIREBASE_PROJECT_ID: optionalNonEmptyString,

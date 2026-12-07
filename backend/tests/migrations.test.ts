@@ -6,6 +6,7 @@ import type { Pool, PoolClient, QueryResult } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
   discoverMigrationFiles,
+  ensureDatabaseSchemaReadyOnStartup,
   executeMigrationsWithPool,
   validateMigrationFilesSafety,
   verifyMigrationObjectsInTx,
@@ -199,5 +200,43 @@ describe('database migration runner (0001-0009)', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('applies additive migration 0009 at startup when users exists without firebase_uid or tracking table', async () => {
+    const executed: string[] = [];
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        const trimmed = sql.trim();
+        executed.push(trimmed);
+        if (trimmed.includes('AS has_tracking')) {
+          return {
+            rows: [{ has_tracking: false, has_users_table: true, has_firebase_uid: false }],
+            rowCount: 1,
+          } as unknown as QueryResult;
+        }
+        if (trimmed.includes('FROM pg_class c')) {
+          return {
+            rows: [
+              {
+                tablename: 'password_change_otps',
+                relrowsecurity: true,
+                relforcerowsecurity: true,
+              },
+            ],
+            rowCount: 1,
+          } as unknown as QueryResult;
+        }
+        if (trimmed.includes('AS ok')) {
+          return { rows: [{ ok: true }], rowCount: 1 } as unknown as QueryResult;
+        }
+        return { rows: [], rowCount: 0 } as unknown as QueryResult;
+      }),
+      release: vi.fn(),
+    } as unknown as PoolClient;
+
+    const fakePool = { connect: async () => client } as unknown as Pick<Pool, 'connect'>;
+    const result = await ensureDatabaseSchemaReadyOnStartup(fakePool);
+    expect(result).toEqual({ action: 'applied_0009_fallback', appliedVersions: ['0009'] });
+    expect(executed).toContain('COMMIT');
   });
 });

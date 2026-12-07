@@ -81,7 +81,9 @@ export function UserSecurityPage() {
     },
   });
 
+  const [isNewPasswordFocused, setIsNewPasswordFocused] = useState(false);
   const newPasswordValue = watch('newPassword', '');
+  const newPasswordField = register('newPassword');
   const currentPasswordValue = watch('currentPassword', '');
 
   const handleRequestOtpStep = async (values: {
@@ -199,9 +201,17 @@ export function UserSecurityPage() {
                 autoComplete="new-password"
                 placeholder="Enter a strong new password"
                 error={errors.newPassword?.message}
-                {...register('newPassword')}
+                {...newPasswordField}
+                onFocus={() => setIsNewPasswordFocused(true)}
+                onBlur={(event) => {
+                  void newPasswordField.onBlur(event);
+                  setIsNewPasswordFocused(false);
+                }}
               />
-              <PasswordStrengthIndicator password={newPasswordValue} />
+              <PasswordStrengthIndicator
+                password={newPasswordValue}
+                visible={isNewPasswordFocused || newPasswordValue.length > 0}
+              />
             </div>
 
             <PasswordInput

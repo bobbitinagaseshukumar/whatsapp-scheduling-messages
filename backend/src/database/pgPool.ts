@@ -18,6 +18,36 @@ function assertValidTenantUserId(userId: string): string {
 
 let pool: Pool | null = null;
 
+function isLocalDatabaseUrl(databaseUrl: string): boolean {
+  try {
+    const parsed = new URL(databaseUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export function buildPgPoolSslConfig(
+  databaseUrl: string,
+  nodeEnv: string,
+  sslCa?: string,
+): { ca?: string; rejectUnauthorized: boolean } | undefined {
+  if (databaseUrl.includes('sslmode=disable') || isLocalDatabaseUrl(databaseUrl)) {
+    return undefined;
+  }
+
+  if (sslCa && sslCa.trim().length > 0) {
+    return { ca: sslCa.trim(), rejectUnauthorized: true };
+  }
+
+  if (nodeEnv === 'production' || databaseUrl.includes('supabase.')) {
+    return { rejectUnauthorized: false };
+  }
+
+  return undefined;
+}
+
 export function getPgPool(): Pool {
   if (!env.DATABASE_URL) {
     throw new IntegrationNotConfiguredError('PostgreSQL (DATABASE_URL)');
@@ -26,7 +56,7 @@ export function getPgPool(): Pool {
   if (!pool) {
     pool = new Pool({
       connectionString: env.DATABASE_URL,
-      ssl: env.NODE_ENV === 'production' ? { rejectUnauthorized: true } : undefined,
+      ssl: buildPgPoolSslConfig(env.DATABASE_URL, env.NODE_ENV, env.DATABASE_SSL_CA),
       max: 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,

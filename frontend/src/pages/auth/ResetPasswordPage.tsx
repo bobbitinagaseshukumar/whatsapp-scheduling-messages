@@ -24,6 +24,7 @@ export function ResetPasswordPage() {
   const initialEmail = (location.state as { email?: string } | null)?.email ?? '';
   const [serverError, setServerError] = useState<string | null>(null);
   const [resetSuccessMessage, setResetSuccessMessage] = useState<string | null>(null);
+  const [isPasswordFocused, setIsPasswordFocused] = useState(false);
 
   usePageMeta({
     title: 'Reset Password — WhatsApp Scheduler',
@@ -49,6 +50,7 @@ export function ResetPasswordPage() {
   });
 
   const newPasswordValue = watch('newPassword', '');
+  const newPasswordField = register('newPassword');
 
   const onSubmit = async (values: ResetPasswordFormValues) => {
     setServerError(null);
@@ -119,7 +121,7 @@ export function ResetPasswordPage() {
             autoComplete="email"
             placeholder="jane@company.com"
             error={errors.email?.message}
-            {...registerLiveEmailField(register, trigger, clearErrors)}
+            {...registerLiveEmailField(register, trigger, clearErrors, Boolean(errors.email))}
           />
 
           <div className="space-y-1.5">
@@ -144,9 +146,17 @@ export function ResetPasswordPage() {
               autoComplete="new-password"
               placeholder="Create a strong new password"
               error={errors.newPassword?.message}
-              {...register('newPassword')}
+              {...newPasswordField}
+              onFocus={() => setIsPasswordFocused(true)}
+              onBlur={(event) => {
+                void newPasswordField.onBlur(event);
+                setIsPasswordFocused(false);
+              }}
             />
-            <PasswordStrengthIndicator password={newPasswordValue} />
+            <PasswordStrengthIndicator
+              password={newPasswordValue}
+              visible={isPasswordFocused || newPasswordValue.length > 0}
+            />
           </div>
 
           <PasswordInput
