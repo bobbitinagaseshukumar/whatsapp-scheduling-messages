@@ -12,7 +12,11 @@ import {
 import { Button, Input } from '../../components/common';
 import { AUTH_ROUTES } from '../../constants/routes';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { resetPasswordFormSchema, type ResetPasswordFormValues } from '../../schemas/authSchemas';
+import {
+  registerLiveEmailField,
+  resetPasswordFormSchema,
+  type ResetPasswordFormValues,
+} from '../../schemas/authSchemas';
 import { authService } from '../../services/authService';
 
 export function ResetPasswordPage() {
@@ -31,6 +35,8 @@ export function ResetPasswordPage() {
     register,
     handleSubmit,
     watch,
+    trigger,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<ResetPasswordFormValues>({
     resolver: zodResolver(resetPasswordFormSchema),
@@ -113,7 +119,7 @@ export function ResetPasswordPage() {
             autoComplete="email"
             placeholder="jane@company.com"
             error={errors.email?.message}
-            {...register('email')}
+            {...registerLiveEmailField(register, trigger, clearErrors)}
           />
 
           <div className="space-y-1.5">

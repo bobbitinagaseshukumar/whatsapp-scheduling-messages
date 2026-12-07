@@ -1,9 +1,12 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiClientError } from '../src/api/client';
 import App from '../src/App';
-import { firebaseClient } from '../src/integrations/firebaseClient';
+import {
+  firebaseClient,
+  shouldFallbackToLegacyPasswordLogin,
+} from '../src/integrations/firebaseClient';
 import { authService } from '../src/services/authService';
 
 vi.mock('../src/integrations/firebaseClient', async (importOriginal) => {
@@ -366,7 +369,7 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
     expect(screen.getByText('All password requirements met')).toBeInTheDocument();
   });
 
-  it('renders Welcome back greeting, OTP guidance links, and Firebase Google sign-in flows', async () => {
+  it('renders Welcome back heading, places Google button at the bottom, removes Already registered clutter, and shows live red email errors', async () => {
     const user = userEvent.setup();
     mockedFirebaseClient.isConfigured.mockReturnValue(true);
     mockedFirebaseClient.signInWithGoogle.mockResolvedValue({
@@ -390,14 +393,51 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
       fullName: 'Google User',
     });
 
+    expect(shouldFallbackToLegacyPasswordLogin({ code: 'auth/operation-not-allowed' })).toBe(true);
+
+    // 1. Register page: no "Already registered?", Google button after Create Account, live red email feedback
+    window.history.pushState({}, '', '/register');
+    render(<App />);
+
+    expect(screen.queryByText(/Already registered\?/i)).not.toBeInTheDocument();
+    const createAccountBtn = screen.getByRole('button', { name: 'Create Account' });
+    const registerGoogleBtn = screen.getByRole('button', { name: 'Continue with Google' });
+    expect(
+      Boolean(
+        createAccountBtn.compareDocumentPosition(registerGoogleBtn) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+
+    const registerEmailInput = screen.getByLabelText('Email address');
+    await user.type(registerEmailInput, 'wrong-email');
+    expect(await screen.findByText('Enter a valid email address')).toBeInTheDocument();
+    expect(registerEmailInput).toHaveAttribute('aria-invalid', 'true');
+
+    await user.clear(registerEmailInput);
+    await user.type(registerEmailInput, 'valid@example.com');
+    await waitFor(() => {
+      expect(screen.queryByText('Enter a valid email address')).not.toBeInTheDocument();
+    });
+
+    // 2. Login page: prominent "Welcome back", live red email check, Google button at bottom
+    cleanup();
     window.history.pushState({}, '', '/login');
     render(<App />);
 
-    expect(screen.getByText('Welcome back')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Verify email OTP/i })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Reset password via OTP/i })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Welcome back' })).toBeInTheDocument();
+    const loginBtn = screen.getByRole('button', { name: 'Login' });
+    const loginGoogleBtn = screen.getByRole('button', { name: 'Continue with Google' });
+    expect(
+      Boolean(loginBtn.compareDocumentPosition(loginGoogleBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
 
-    await user.click(screen.getByRole('button', { name: 'Continue with Google' }));
+    const loginEmailInput = screen.getByLabelText('Email address');
+    await user.type(loginEmailInput, 'bad@mail');
+    expect(await screen.findByText('Enter a valid email address')).toBeInTheDocument();
+    expect(loginEmailInput).toHaveAttribute('aria-invalid', 'true');
+
+    await user.click(loginGoogleBtn);
     expect(
       await screen.findByRole('heading', { name: 'Waiting for Administrator Approval' }),
     ).toBeInTheDocument();
@@ -415,6 +455,7 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
       csrfToken: 'google-csrf-token',
     });
 
+    cleanup();
     window.history.pushState({}, '', '/login');
     render(<App />);
 

@@ -53,7 +53,8 @@ export function shouldFallbackToLegacyPasswordLogin(error: unknown): boolean {
   return (
     code === 'auth/user-not-found' ||
     code === 'auth/invalid-credential' ||
-    code === 'auth/wrong-password'
+    code === 'auth/wrong-password' ||
+    code === 'auth/operation-not-allowed'
   );
 }
 
@@ -76,6 +77,8 @@ export function mapFirebaseClientErrorMessage(error: unknown, fallback: string):
       return 'Too many failed attempts. Please try again later.';
     case 'auth/network-request-failed':
       return 'Unable to reach authentication service. Check your connection and try again.';
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method is not enabled in Firebase Authentication Console yet.';
     case 'auth/popup-closed-by-user':
       return 'Google sign-in was canceled before completion.';
     case 'auth/popup-blocked':
@@ -122,7 +125,11 @@ export const firebaseClient = {
         },
       };
     } catch (error) {
-      if (extractFirebaseClientCode(error) === 'auth/email-already-in-use') {
+      const code = extractFirebaseClientCode(error);
+      if (code === 'auth/operation-not-allowed') {
+        return null;
+      }
+      if (code === 'auth/email-already-in-use') {
         // Recover cleanly only if caller proves ownership of the unlinked Firebase account
         try {
           const recovered = await signInWithEmailAndPassword(auth, params.email, params.password);
@@ -184,6 +191,9 @@ export const firebaseClient = {
         idToken,
       };
     } catch (error) {
+      if (extractFirebaseClientCode(error) === 'auth/operation-not-allowed') {
+        throw new Error('Google sign-in is not enabled in Firebase Authentication Console yet.');
+      }
       throw new Error(mapFirebaseClientErrorMessage(error, 'Google sign-in failed.'));
     }
   },

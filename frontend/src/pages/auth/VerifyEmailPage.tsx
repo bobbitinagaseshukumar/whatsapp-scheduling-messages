@@ -8,7 +8,11 @@ import { AuthLayout, OtpInput } from '../../components/auth';
 import { Button, Input } from '../../components/common';
 import { AUTH_ROUTES } from '../../constants/routes';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { verifyEmailFormSchema, type VerifyEmailFormValues } from '../../schemas/authSchemas';
+import {
+  registerLiveEmailField,
+  verifyEmailFormSchema,
+  type VerifyEmailFormValues,
+} from '../../schemas/authSchemas';
 import { authService, maskEmailDisplay } from '../../services/authService';
 
 interface VerifyLocationState {
@@ -52,6 +56,8 @@ export function VerifyEmailPage() {
     register,
     handleSubmit,
     watch,
+    trigger,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<VerifyEmailFormValues>({
     resolver: zodResolver(verifyEmailFormSchema),
@@ -174,7 +180,7 @@ export function VerifyEmailPage() {
             autoComplete="email"
             placeholder="jane@company.com"
             error={errors.email?.message}
-            {...register('email')}
+            {...registerLiveEmailField(register, trigger, clearErrors)}
           />
         )}
 

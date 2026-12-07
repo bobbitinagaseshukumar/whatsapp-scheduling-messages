@@ -1,3 +1,4 @@
+import type { Path, UseFormClearErrors, UseFormRegister, UseFormTrigger } from 'react-hook-form';
 import { z } from 'zod';
 
 export const emailSchema = z
@@ -73,3 +74,29 @@ export type VerifyEmailFormValues = z.infer<typeof verifyEmailFormSchema>;
 export type LoginFormValues = z.infer<typeof loginFormSchema>;
 export type ForgotPasswordFormValues = z.infer<typeof forgotPasswordFormSchema>;
 export type ResetPasswordFormValues = z.infer<typeof resetPasswordFormSchema>;
+
+/**
+ * Attaches live validation to an email field so malformed addresses highlight
+ * immediately in red as the user types, while clearing errors if cleared before submit.
+ */
+export function registerLiveEmailField<TFieldValues extends { email: string }>(
+  registerFn: UseFormRegister<TFieldValues>,
+  triggerFn: UseFormTrigger<TFieldValues>,
+  clearErrorsFn: UseFormClearErrors<TFieldValues>,
+) {
+  const emailField = 'email' as Path<TFieldValues>;
+  return registerFn(emailField, {
+    onChange: (event: { target: { value: string } }) => {
+      if (event.target.value.trim().length > 0) {
+        void triggerFn(emailField);
+      } else {
+        clearErrorsFn(emailField);
+      }
+    },
+    onBlur: (event: { target: { value: string } }) => {
+      if (event.target.value.trim().length > 0) {
+        void triggerFn(emailField);
+      }
+    },
+  });
+}

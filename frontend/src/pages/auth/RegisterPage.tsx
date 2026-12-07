@@ -1,5 +1,4 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { MailCheck } from 'lucide-react';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useNavigate } from 'react-router-dom';
@@ -16,7 +15,11 @@ import { useAuth } from '../../hooks/useAuth';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { signInWithGoogleAndBackend } from '../../integrations/firebaseAuthFlow';
 import { firebaseClient, type FirebaseRegistrationHandle } from '../../integrations/firebaseClient';
-import { registerFormSchema, type RegisterFormValues } from '../../schemas/authSchemas';
+import {
+  registerFormSchema,
+  registerLiveEmailField,
+  type RegisterFormValues,
+} from '../../schemas/authSchemas';
 import { authService, maskEmailDisplay } from '../../services/authService';
 
 export function RegisterPage() {
@@ -36,6 +39,8 @@ export function RegisterPage() {
     register,
     handleSubmit,
     watch,
+    trigger,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<RegisterFormValues>({
     resolver: zodResolver(registerFormSchema),
@@ -139,27 +144,15 @@ export function RegisterPage() {
 
   return (
     <AuthLayout
-      badgeText="Start with protected access"
       title="Create your account"
-      subtitle="Sign up with Google or email. Email OTP verification and administrator approval are required before access."
+      subtitle="Register with your email address. Email verification and administrator approval are required before access."
       footer={
-        <div className="space-y-1.5">
-          <p>
-            Already have an account?{' '}
-            <Link to={AUTH_ROUTES.LOGIN} className="font-semibold text-brand-700 hover:underline">
-              Sign in
-            </Link>
-          </p>
-          <p className="text-xs text-slate-500">
-            Already registered?{' '}
-            <Link
-              to={AUTH_ROUTES.VERIFY_EMAIL}
-              className="font-medium text-brand-700 hover:underline"
-            >
-              Verify email OTP
-            </Link>
-          </p>
-        </div>
+        <p>
+          Already have an account?{' '}
+          <Link to={AUTH_ROUTES.LOGIN} className="font-semibold text-brand-700 hover:underline">
+            Sign in
+          </Link>
+        </p>
       }
     >
       <div className="space-y-5">
@@ -189,21 +182,6 @@ export function RegisterPage() {
           </div>
         )}
 
-        <GoogleAuthButton
-          label="Continue with Google"
-          isLoading={isGoogleLoading}
-          disabled={isSubmitting}
-          onClick={() => void handleGoogleSignUp()}
-        />
-
-        <div className="relative flex items-center py-0.5">
-          <div className="w-full border-t border-slate-200" />
-          <span className="shrink-0 bg-white px-3 text-xs font-medium text-slate-400">
-            or register with email &amp; OTP
-          </span>
-          <div className="w-full border-t border-slate-200" />
-        </div>
-
         <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-4">
           <Input
             label="Full name"
@@ -220,7 +198,7 @@ export function RegisterPage() {
             autoComplete="email"
             placeholder="jane@company.com"
             error={errors.email?.message}
-            {...register('email')}
+            {...registerLiveEmailField(register, trigger, clearErrors)}
           />
 
           <div className="space-y-2">
@@ -277,12 +255,18 @@ export function RegisterPage() {
           </Button>
         </form>
 
-        <div className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/85 px-3.5 py-2.5 text-xs text-slate-600">
-          <MailCheck className="h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
-          <span>
-            After email registration, we send a 6-digit verification OTP to confirm your inbox.
-          </span>
+        <div className="relative flex items-center py-0.5">
+          <div className="w-full border-t border-slate-200" />
+          <span className="shrink-0 bg-white px-3 text-xs font-medium text-slate-400">or</span>
+          <div className="w-full border-t border-slate-200" />
         </div>
+
+        <GoogleAuthButton
+          label="Continue with Google"
+          isLoading={isGoogleLoading}
+          disabled={isSubmitting}
+          onClick={() => void handleGoogleSignUp()}
+        />
       </div>
     </AuthLayout>
   );

@@ -1,5 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { ArrowRight, MailCheck, Sparkles } from 'lucide-react';
+import { Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
@@ -14,7 +14,11 @@ import {
   navigateForAccountStateError,
   signInWithGoogleAndBackend,
 } from '../../integrations/firebaseAuthFlow';
-import { loginFormSchema, type LoginFormValues } from '../../schemas/authSchemas';
+import {
+  loginFormSchema,
+  registerLiveEmailField,
+  type LoginFormValues,
+} from '../../schemas/authSchemas';
 import { authService } from '../../services/authService';
 import type { AuthUser } from '../../types/auth';
 
@@ -34,6 +38,8 @@ export function LoginPage() {
     register,
     handleSubmit,
     watch,
+    trigger,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<LoginFormValues>({
     resolver: zodResolver(loginFormSchema),
@@ -112,7 +118,7 @@ export function LoginPage() {
       badgeText="Welcome back"
       badgeIcon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
       title="Sign in to your account"
-      subtitle="Welcome back. Access your private WhatsApp Business scheduling dashboard with Google or email."
+      subtitle="Access your private WhatsApp Business scheduling dashboard."
       footer={
         <p>
           Don&apos;t have an account?{' '}
@@ -123,6 +129,13 @@ export function LoginPage() {
       }
     >
       <div className="space-y-5">
+        <div className="border-b border-slate-100 pb-4">
+          <h2 className="text-lg font-bold tracking-tight text-navy-900">Welcome back</h2>
+          <p className="mt-0.5 text-xs text-slate-500">
+            Sign in with your email and password or continue with Google below.
+          </p>
+        </div>
+
         {serverError && (
           <div
             role="alert"
@@ -132,21 +145,6 @@ export function LoginPage() {
           </div>
         )}
 
-        <GoogleAuthButton
-          label="Continue with Google"
-          isLoading={isGoogleLoading}
-          disabled={isSubmitting}
-          onClick={() => void handleGoogleLogin()}
-        />
-
-        <div className="relative flex items-center py-0.5">
-          <div className="w-full border-t border-slate-200" />
-          <span className="shrink-0 bg-white px-3 text-xs font-medium text-slate-400">
-            or sign in with email
-          </span>
-          <div className="w-full border-t border-slate-200" />
-        </div>
-
         <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-4">
           <Input
             label="Email address"
@@ -154,7 +152,7 @@ export function LoginPage() {
             autoComplete="email"
             placeholder="jane@company.com"
             error={errors.email?.message}
-            {...register('email')}
+            {...registerLiveEmailField(register, trigger, clearErrors)}
           />
 
           <PasswordInput
@@ -194,34 +192,18 @@ export function LoginPage() {
           </Button>
         </form>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50/85 p-3.5 text-xs text-slate-600">
-          <div className="flex items-start gap-2.5">
-            <MailCheck className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
-            <div className="space-y-2">
-              <p className="font-semibold text-navy-900">Email verification &amp; OTP support</p>
-              <p className="leading-relaxed">
-                Email signups use a 6-digit email OTP verification code and administrator approval
-                before workspace access.
-              </p>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 font-semibold text-brand-700">
-                <Link
-                  to={AUTH_ROUTES.VERIFY_EMAIL}
-                  className="inline-flex items-center gap-1 hover:underline"
-                >
-                  <span>Verify email OTP</span>
-                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                </Link>
-                <Link
-                  to={AUTH_ROUTES.FORGOT_PASSWORD}
-                  className="inline-flex items-center gap-1 hover:underline"
-                >
-                  <span>Reset password via OTP</span>
-                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                </Link>
-              </div>
-            </div>
-          </div>
+        <div className="relative flex items-center py-0.5">
+          <div className="w-full border-t border-slate-200" />
+          <span className="shrink-0 bg-white px-3 text-xs font-medium text-slate-400">or</span>
+          <div className="w-full border-t border-slate-200" />
         </div>
+
+        <GoogleAuthButton
+          label="Continue with Google"
+          isLoading={isGoogleLoading}
+          disabled={isSubmitting}
+          onClick={() => void handleGoogleLogin()}
+        />
       </div>
     </AuthLayout>
   );

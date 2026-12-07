@@ -7,7 +7,11 @@ import { AuthLayout } from '../../components/auth';
 import { Button, Input } from '../../components/common';
 import { AUTH_ROUTES } from '../../constants/routes';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { forgotPasswordFormSchema, type ForgotPasswordFormValues } from '../../schemas/authSchemas';
+import {
+  forgotPasswordFormSchema,
+  registerLiveEmailField,
+  type ForgotPasswordFormValues,
+} from '../../schemas/authSchemas';
 import { authService } from '../../services/authService';
 
 export function ForgotPasswordPage() {
@@ -24,6 +28,8 @@ export function ForgotPasswordPage() {
   const {
     register,
     handleSubmit,
+    trigger,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<ForgotPasswordFormValues>({
     resolver: zodResolver(forgotPasswordFormSchema),
@@ -97,7 +103,7 @@ export function ForgotPasswordPage() {
           autoComplete="email"
           placeholder="jane@company.com"
           error={errors.email?.message}
-          {...register('email')}
+          {...registerLiveEmailField(register, trigger, clearErrors)}
         />
 
         <Button type="submit" size="lg" isLoading={isSubmitting} className="w-full">
