@@ -1,0 +1,127 @@
+import { apiRequest } from '../api/client';
+import type {
+  ChangePasswordPayload,
+  ChangePasswordResponse,
+  NotificationPreferencesResponse,
+  PaginatedUserActivity,
+  RequestChangePasswordOtpPayload,
+  RequestChangePasswordOtpResponse,
+  UpdateNotificationPreferencesPayload,
+  UpdateProfilePayload,
+  UserActivityCategory,
+  UserDashboardOverview,
+  UserProfileResponse,
+  UserSessionItem,
+} from '../types/userDashboard';
+
+export const userDashboardService = {
+  async getOverview(): Promise<UserDashboardOverview> {
+    const response = await apiRequest<UserDashboardOverview>('/dashboard/overview');
+    return response.data;
+  },
+
+  async getActivity(params: {
+    page: number;
+    pageSize: number;
+    category: 'ALL' | UserActivityCategory;
+  }): Promise<PaginatedUserActivity> {
+    const query = new URLSearchParams({
+      page: String(params.page),
+      pageSize: String(params.pageSize),
+      category: params.category,
+    });
+    const response = await apiRequest<PaginatedUserActivity>(
+      `/dashboard/activity?${query.toString()}`,
+    );
+    return response.data;
+  },
+
+  async getProfile(): Promise<UserProfileResponse> {
+    const response = await apiRequest<UserProfileResponse>('/account/profile');
+    return response.data;
+  },
+
+  async updateProfile(
+    payload: UpdateProfilePayload,
+    csrfToken: string,
+  ): Promise<UserProfileResponse> {
+    const response = await apiRequest<UserProfileResponse>('/account/profile', {
+      method: 'PATCH',
+      body: payload,
+      csrfToken,
+    });
+    return response.data;
+  },
+
+  async requestChangePasswordOtp(
+    payload: RequestChangePasswordOtpPayload,
+    csrfToken: string,
+    headers?: Record<string, string>,
+  ): Promise<RequestChangePasswordOtpResponse> {
+    const response = await apiRequest<RequestChangePasswordOtpResponse>(
+      '/account/change-password/request-otp',
+      {
+        method: 'POST',
+        body: payload,
+        csrfToken,
+        headers,
+      },
+    );
+    return response.data;
+  },
+
+  async changePassword(
+    payload: ChangePasswordPayload,
+    csrfToken: string,
+    headers?: Record<string, string>,
+  ): Promise<ChangePasswordResponse> {
+    const response = await apiRequest<ChangePasswordResponse>('/account/change-password', {
+      method: 'POST',
+      body: payload,
+      csrfToken,
+      headers,
+    });
+    return response.data;
+  },
+
+  async listSessions(): Promise<{ sessions: UserSessionItem[] }> {
+    const response = await apiRequest<{ sessions: UserSessionItem[] }>('/account/sessions');
+    return response.data;
+  },
+
+  async revokeSession(
+    sessionId: string,
+    csrfToken: string,
+  ): Promise<{ revoked: true; sessionId: string }> {
+    const response = await apiRequest<{ revoked: true; sessionId: string }>(
+      `/account/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE',
+        csrfToken,
+      },
+    );
+    return response.data;
+  },
+
+  async getNotificationPreferences(): Promise<NotificationPreferencesResponse> {
+    const response = await apiRequest<NotificationPreferencesResponse>(
+      '/account/notification-preferences',
+    );
+    return response.data;
+  },
+
+  async updateNotificationPreferences(
+    payload: UpdateNotificationPreferencesPayload,
+    csrfToken: string,
+  ): Promise<NotificationPreferencesResponse> {
+    const response = await apiRequest<NotificationPreferencesResponse>(
+      '/account/notification-preferences',
+      {
+        method: 'PATCH',
+        body: payload,
+        csrfToken,
+      },
+    );
+    return response.data;
+  },
+};

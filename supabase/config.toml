@@ -1,0 +1,7 @@
+# Supabase Local & Edge Function Project Configuration
+# Note: verify_jwt is set to false ONLY for `dispatch-scheduled-messages` because
+# pg_cron + pg_net authenticates via HMAC-SHA256 (`X-Cron-Timestamp`, `X-Cron-Nonce`,
+# `X-Cron-Signature`) verified strictly inside the Edge Function against CRON_DISPATCH_SECRET.
+
+[functions.dispatch-scheduled-messages]
+verify_jwt = false

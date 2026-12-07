@@ -1,0 +1,1186 @@
+import type { PoolClient } from 'pg';
+import { queryDb, queryDbAsUser, withTransaction } from '../database/pgPool';
+import type { AccountStatus } from '../types/accountStatus';
+import type { UserRole } from '../types/roles';
+import type { AuditLogInput, EmailDeliveryLogInput } from './auth.repository';
+import type { PaginatedResult } from './base.repository';
+
+export const USER_VISIBLE_ACTIVITY_ACTIONS = [
+  'USER_REGISTERED',
+  'USER_EMAIL_VERIFIED',
+  'USER_LOGIN_SUCCEEDED',
+  'USER_LOGGED_OUT',
+  'USER_PASSWORD_RESET_COMPLETED',
+  'USER_PROFILE_UPDATED',
+  'USER_PASSWORD_CHANGE_OTP_REQUESTED',
+  'USER_PASSWORD_CHANGED',
+  'USER_SESSION_REVOKED',
+  'USER_NOTIFICATION_PREFERENCES_UPDATED',
+  'WHATSAPP_CONNECTION_INITIATED',
+  'WHATSAPP_AUTHORIZATION_COMPLETED',
+  'WHATSAPP_CONNECTION_ESTABLISHED',
+  'WHATSAPP_CONNECTION_FAILED',
+  'WHATSAPP_CONNECTION_STATUS_CHANGED',
+  'WHATSAPP_CONNECTION_DISCONNECTED',
+  'CONTACT_CREATED',
+  'CONTACT_UPDATED',
+  'CONTACT_DELETED',
+  'CONTACT_CSV_IMPORTED',
+  'CONTACT_OPTED_IN',
+  'CONTACT_OPTED_OUT',
+  'ADMIN_APPROVAL_APPROVED',
+  'ADMIN_APPROVAL_REJECTED',
+  'ADMIN_USER_SUSPENDED',
+  'ADMIN_USER_REACTIVATED',
+] as const;
+
+export type UserActivityCategory = 'SECURITY' | 'ACCOUNT' | 'ADMIN';
+
+const ACTIVITY_CATEGORY_BY_ACTION: Record<string, UserActivityCategory> = {
+  USER_LOGIN_SUCCEEDED: 'SECURITY',
+  USER_LOGGED_OUT: 'SECURITY',
+  USER_PASSWORD_RESET_COMPLETED: 'SECURITY',
+  USER_PASSWORD_CHANGE_OTP_REQUESTED: 'SECURITY',
+  USER_PASSWORD_CHANGED: 'SECURITY',
+  USER_SESSION_REVOKED: 'SECURITY',
+  USER_REGISTERED: 'ACCOUNT',
+  USER_EMAIL_VERIFIED: 'ACCOUNT',
+  USER_PROFILE_UPDATED: 'ACCOUNT',
+  USER_NOTIFICATION_PREFERENCES_UPDATED: 'ACCOUNT',
+  WHATSAPP_CONNECTION_INITIATED: 'ACCOUNT',
+  WHATSAPP_AUTHORIZATION_COMPLETED: 'ACCOUNT',
+  WHATSAPP_CONNECTION_ESTABLISHED: 'ACCOUNT',
+  WHATSAPP_CONNECTION_FAILED: 'ACCOUNT',
+  WHATSAPP_CONNECTION_STATUS_CHANGED: 'ACCOUNT',
+  WHATSAPP_CONNECTION_DISCONNECTED: 'ACCOUNT',
+  CONTACT_CREATED: 'ACCOUNT',
+  CONTACT_UPDATED: 'ACCOUNT',
+  CONTACT_DELETED: 'ACCOUNT',
+  CONTACT_CSV_IMPORTED: 'ACCOUNT',
+  CONTACT_OPTED_IN: 'ACCOUNT',
+  CONTACT_OPTED_OUT: 'ACCOUNT',
+  ADMIN_APPROVAL_APPROVED: 'ADMIN',
+  ADMIN_APPROVAL_REJECTED: 'ADMIN',
+  ADMIN_USER_SUSPENDED: 'ADMIN',
+  ADMIN_USER_REACTIVATED: 'ADMIN',
+};
+
+const SECURITY_ACTIVITY_ACTIONS = Object.entries(ACTIVITY_CATEGORY_BY_ACTION)
+  .filter(([, cat]) => cat === 'SECURITY')
+  .map(([action]) => action);
+const ACCOUNT_ACTIVITY_ACTIONS = Object.entries(ACTIVITY_CATEGORY_BY_ACTION)
+  .filter(([, cat]) => cat === 'ACCOUNT')
+  .map(([action]) => action);
+const ADMIN_ACTIVITY_ACTIONS = Object.entries(ACTIVITY_CATEGORY_BY_ACTION)
+  .filter(([, cat]) => cat === 'ADMIN')
+  .map(([action]) => action);
+
+export function formatUserSafeActivitySummary(
+  action: string,
+  metadata?: Record<string, unknown> | null,
+): { category: UserActivityCategory; summary: string } {
+  const category = ACTIVITY_CATEGORY_BY_ACTION[action] ?? 'ACCOUNT';
+  const safeReason =
+    typeof metadata?.reason === 'string' && metadata.reason.trim().length > 0
+      ? metadata.reason.trim()
+      : null;
+
+  switch (action) {
+    case 'USER_REGISTERED':
+      return { category, summary: 'Registered your account' };
+    case 'USER_EMAIL_VERIFIED':
+      return { category, summary: 'Verified your email address' };
+    case 'USER_LOGIN_SUCCEEDED':
+      return { category, summary: 'Signed in to your account' };
+    case 'USER_LOGGED_OUT':
+      return { category, summary: 'Signed out of an active session' };
+    case 'USER_PASSWORD_RESET_COMPLETED':
+      return { category, summary: 'Completed password reset via email recovery code' };
+    case 'USER_PROFILE_UPDATED':
+      return { category, summary: 'Updated profile details or timezone preferences' };
+    case 'USER_PASSWORD_CHANGE_OTP_REQUESTED':
+      return { category, summary: 'Requested an email verification OTP to change password' };
+    case 'USER_PASSWORD_CHANGED':
+      return { category, summary: 'Changed account password and revoked other active sessions' };
+    case 'USER_SESSION_REVOKED':
+      return { category, summary: 'Revoked another active login session' };
+    case 'USER_NOTIFICATION_PREFERENCES_UPDATED':
+      return { category, summary: 'Updated email notification preferences' };
+    case 'WHATSAPP_CONNECTION_INITIATED':
+      return { category, summary: 'Started Meta WhatsApp Business connection flow' };
+    case 'WHATSAPP_AUTHORIZATION_COMPLETED':
+      return { category, summary: 'Verified Meta WhatsApp Business authorization grant' };
+    case 'WHATSAPP_CONNECTION_ESTABLISHED': {
+      const displayNumber =
+        typeof metadata?.displayPhoneNumber === 'string' ? metadata.displayPhoneNumber : null;
+      return {
+        category,
+        summary: displayNumber
+          ? `Connected WhatsApp Business phone number (${displayNumber})`
+          : 'Connected WhatsApp Business account',
+      };
+    }
+    case 'WHATSAPP_CONNECTION_FAILED':
+      return { category, summary: 'WhatsApp Business connection attempt could not be completed' };
+    case 'WHATSAPP_CONNECTION_STATUS_CHANGED': {
+      const next = typeof metadata?.newStatus === 'string' ? metadata.newStatus : null;
+      return {
+        category,
+        summary: next
+          ? `WhatsApp connection status updated to ${next}`
+          : 'WhatsApp connection status updated',
+      };
+    }
+    case 'WHATSAPP_CONNECTION_DISCONNECTED':
+      return { category, summary: 'Disconnected WhatsApp Business account' };
+    case 'CONTACT_CREATED':
+      return { category, summary: 'Added a new WhatsApp contact' };
+    case 'CONTACT_UPDATED':
+      return { category, summary: 'Updated contact details' };
+    case 'CONTACT_DELETED':
+      return { category, summary: 'Removed a contact from your directory' };
+    case 'CONTACT_CSV_IMPORTED':
+      return { category, summary: 'Completed CSV contact import' };
+    case 'CONTACT_OPTED_IN':
+      return { category, summary: 'Recorded explicit WhatsApp opt-in consent for a contact' };
+    case 'CONTACT_OPTED_OUT':
+      return { category, summary: 'Recorded WhatsApp opt-out for a contact' };
+    case 'ADMIN_APPROVAL_APPROVED':
+      return {
+        category,
+        summary: safeReason
+          ? `Account approved by administrator (${safeReason})`
+          : 'Account registration approved by administrator',
+      };
+    case 'ADMIN_APPROVAL_REJECTED':
+      return {
+        category,
+        summary: safeReason
+          ? `Account registration reviewed (${safeReason})`
+          : 'Account registration rejected by administrator',
+      };
+    case 'ADMIN_USER_SUSPENDED':
+      return {
+        category,
+        summary: safeReason
+          ? `Account suspended by administrator (${safeReason})`
+          : 'Account suspended by administrator',
+      };
+    case 'ADMIN_USER_REACTIVATED':
+      return { category, summary: 'Account reactivated by administrator' };
+    default:
+      return { category, summary: 'Recorded account event' };
+  }
+}
+
+export interface UserProfileRecord {
+  userId: string;
+  email: string;
+  emailVerified: boolean;
+  emailVerifiedAt: Date | null;
+  role: UserRole;
+  accountStatus: AccountStatus;
+  fullName: string;
+  displayName: string | null;
+  timezone: string;
+  lastLoginAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface UserPasswordCredentialsRecord {
+  userId: string;
+  email: string;
+  fullName: string;
+  passwordHash: string | null;
+  firebaseUid: string | null;
+  accountStatus: AccountStatus;
+}
+
+export interface PasswordChangeOtpRecord {
+  id: string;
+  userId: string;
+  otpHash: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: Date;
+  consumedAt: Date | null;
+  invalidatedAt: Date | null;
+  createdAt: Date;
+}
+
+export type PasswordChangeConsumeStatus =
+  'VERIFIED' | 'NOT_FOUND' | 'EXPIRED' | 'TOO_MANY_ATTEMPTS' | 'INVALID_CODE';
+
+export interface PasswordChangeConsumeResult {
+  status: PasswordChangeConsumeStatus;
+  revokedOtherSessionsCount?: number;
+}
+
+export interface UserSessionRecord {
+  id: string;
+  userId: string;
+  ipAddress: string | null;
+  userAgent: string | null;
+  idleExpiresAt: Date;
+  expiresAt: Date;
+  revokedAt: Date | null;
+  lastSeenAt: Date;
+  createdAt: Date;
+}
+
+export interface NotificationPreferencesRecord {
+  userId: string;
+  emailSecurityAlerts: boolean;
+  emailAccountActivity: boolean;
+  emailDeliveryNotifications: boolean;
+  emailScheduleReminders: boolean;
+  updatedAt: Date;
+}
+
+export interface UserActivityRecord {
+  id: string;
+  action: string;
+  category: UserActivityCategory;
+  summary: string;
+  createdAt: Date;
+}
+
+export interface UpdateUserProfileInput {
+  userId: string;
+  fullName: string;
+  displayName?: string | null;
+  timezone: string;
+}
+
+export interface UpdatePasswordAndSessionsInput {
+  userId: string;
+  currentSessionId: string | null;
+  newPasswordHash: string | null;
+  ipAddress: string | null;
+  userAgent: string | null;
+  requestId: string | null;
+}
+
+export interface VerifyPasswordChangeOtpInput {
+  userId: string;
+  currentSessionId: string | null;
+  newPasswordHash: string | null;
+  verifyHash: (expectedHash: string) => boolean;
+  onVerifiedBeforeCommit?: (credentials: UserPasswordCredentialsRecord) => Promise<{
+    firebaseUid?: string | null;
+    authProvider?: 'LOCAL' | 'FIREBASE' | 'HYBRID';
+  } | void>;
+  ipAddress: string | null;
+  userAgent: string | null;
+  requestId: string | null;
+}
+
+export interface UpsertNotificationPreferencesInput {
+  userId: string;
+  emailAccountActivity?: boolean;
+  emailDeliveryNotifications?: boolean;
+  emailScheduleReminders?: boolean;
+}
+
+export interface UserDashboardRepository {
+  getProfileByUserId(userId: string): Promise<UserProfileRecord | null>;
+  updateProfile(input: UpdateUserProfileInput, audit: AuditLogInput): Promise<UserProfileRecord>;
+  getPasswordCredentials(userId: string): Promise<UserPasswordCredentialsRecord | null>;
+  getLatestPasswordChangeOtp(userId: string): Promise<PasswordChangeOtpRecord | null>;
+  countRecentPasswordChangeOtps(userId: string, since: Date): Promise<number>;
+  issuePasswordChangeOtp(params: {
+    userId: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string>;
+  invalidatePasswordChangeOtpById(otpId: string): Promise<void>;
+  verifyPasswordChangeOtpAndUpdatePassword(
+    input: VerifyPasswordChangeOtpInput,
+  ): Promise<PasswordChangeConsumeResult>;
+  changePasswordAndRevokeOtherSessions(
+    input: UpdatePasswordAndSessionsInput,
+  ): Promise<{ revokedOtherSessionsCount: number }>;
+  countActiveSessions(userId: string): Promise<number>;
+  listActiveSessions(userId: string): Promise<UserSessionRecord[]>;
+  findSessionForUser(userId: string, sessionId: string): Promise<UserSessionRecord | null>;
+  revokeSessionForUser(userId: string, sessionId: string, audit: AuditLogInput): Promise<boolean>;
+  getNotificationPreferences(userId: string): Promise<NotificationPreferencesRecord>;
+  upsertNotificationPreferences(
+    input: UpsertNotificationPreferencesInput,
+    audit: AuditLogInput,
+  ): Promise<NotificationPreferencesRecord>;
+  listUserActivity(params: {
+    userId: string;
+    category?: 'ALL' | UserActivityCategory;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<UserActivityRecord> & { totalPages: number }>;
+  recordAuditLog(input: AuditLogInput): Promise<void>;
+  recordEmailDelivery(input: EmailDeliveryLogInput): Promise<void>;
+  getWhatsAppConnectionSummary?(userId: string): Promise<{
+    status: 'CONNECTED' | 'EXPIRED' | 'ERROR';
+    displayPhoneNumber: string;
+  } | null>;
+  getContactsCountSummary?(userId: string): Promise<number>;
+  getMessageCountSummary?(userId: string): Promise<{
+    scheduled: number;
+    sent: number;
+    failed: number;
+  }>;
+}
+
+interface ProfileRow {
+  user_id: string;
+  email: string;
+  email_verified: boolean;
+  email_verified_at: Date | null;
+  role: UserRole;
+  account_status: AccountStatus;
+  full_name: string;
+  display_name: string | null;
+  timezone: string;
+  last_login_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface PasswordCredentialsRow {
+  user_id: string;
+  email: string;
+  full_name: string;
+  password_hash: string | null;
+  firebase_uid: string | null;
+  account_status: AccountStatus;
+}
+
+interface SessionRow {
+  id: string;
+  user_id: string;
+  ip_address: string | null;
+  user_agent: string | null;
+  idle_expires_at: Date;
+  expires_at: Date;
+  revoked_at: Date | null;
+  last_seen_at: Date;
+  created_at: Date;
+}
+
+interface NotificationPrefsRow {
+  user_id: string;
+  email_security_alerts: boolean;
+  email_account_activity: boolean;
+  email_delivery_notifications: boolean;
+  email_schedule_reminders: boolean;
+  updated_at: Date;
+}
+
+interface ActivityRow {
+  id: string;
+  action: string;
+  metadata: Record<string, unknown> | null;
+  created_at: Date;
+}
+
+function mapProfileRow(row: ProfileRow): UserProfileRecord {
+  return {
+    userId: row.user_id,
+    email: row.email,
+    emailVerified: row.email_verified,
+    emailVerifiedAt: row.email_verified_at,
+    role: row.role,
+    accountStatus: row.account_status,
+    fullName: row.full_name,
+    displayName: row.display_name,
+    timezone: row.timezone,
+    lastLoginAt: row.last_login_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapSessionRow(row: SessionRow): UserSessionRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    ipAddress: row.ip_address,
+    userAgent: row.user_agent,
+    idleExpiresAt: row.idle_expires_at,
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+    lastSeenAt: row.last_seen_at,
+    createdAt: row.created_at,
+  };
+}
+
+function mapNotificationPrefsRow(row: NotificationPrefsRow): NotificationPreferencesRecord {
+  return {
+    userId: row.user_id,
+    emailSecurityAlerts: Boolean(row.email_security_alerts),
+    emailAccountActivity: Boolean(row.email_account_activity),
+    emailDeliveryNotifications: Boolean(row.email_delivery_notifications),
+    emailScheduleReminders: Boolean(row.email_schedule_reminders),
+    updatedAt: row.updated_at,
+  };
+}
+
+async function insertAuditRow(client: PoolClient, input: AuditLogInput): Promise<void> {
+  await client.query(
+    `
+    INSERT INTO admin_audit_logs (
+      actor_user_id,
+      target_user_id,
+      action,
+      entity_type,
+      entity_id,
+      metadata,
+      ip_address,
+      user_agent,
+      request_id
+    )
+    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::inet, $8, $9)
+    `,
+    [
+      input.actorUserId ?? null,
+      input.targetUserId ?? null,
+      input.action,
+      input.entityType,
+      input.entityId ?? null,
+      JSON.stringify(input.metadata ?? {}),
+      input.ipAddress ?? null,
+      input.userAgent ?? null,
+      input.requestId ?? null,
+    ],
+  );
+}
+
+const PROFILE_SELECT_SQL = `
+  SELECT
+    u.id AS user_id,
+    u.email::text AS email,
+    u.email_verified,
+    u.email_verified_at,
+    COALESCE(r.role, 'USER') AS role,
+    u.account_status,
+    p.full_name,
+    p.display_name,
+    p.timezone,
+    u.last_login_at,
+    u.created_at,
+    p.updated_at
+  FROM users u
+  JOIN user_profiles p ON p.user_id = u.id
+  LEFT JOIN LATERAL (
+    SELECT role
+    FROM user_roles
+    WHERE user_id = u.id
+    ORDER BY granted_at DESC
+    LIMIT 1
+  ) r ON TRUE
+  WHERE u.id = $1
+  LIMIT 1
+`;
+
+export class PgUserDashboardRepository implements UserDashboardRepository {
+  async getProfileByUserId(userId: string): Promise<UserProfileRecord | null> {
+    const result = await queryDb<ProfileRow>(PROFILE_SELECT_SQL, [userId]);
+    const row = result.rows[0];
+    return row ? mapProfileRow(row) : null;
+  }
+
+  async updateProfile(
+    input: UpdateUserProfileInput,
+    audit: AuditLogInput,
+  ): Promise<UserProfileRecord> {
+    return withTransaction(async (client) => {
+      if (input.displayName !== undefined) {
+        await client.query(
+          `
+          UPDATE user_profiles
+          SET full_name = $2,
+              display_name = $3,
+              timezone = $4
+          WHERE user_id = $1
+          `,
+          [input.userId, input.fullName, input.displayName, input.timezone],
+        );
+      } else {
+        await client.query(
+          `
+          UPDATE user_profiles
+          SET full_name = $2,
+              timezone = $3
+          WHERE user_id = $1
+          `,
+          [input.userId, input.fullName, input.timezone],
+        );
+      }
+
+      await insertAuditRow(client, audit);
+
+      const updated = await client.query<ProfileRow>(PROFILE_SELECT_SQL, [input.userId]);
+      const row = updated.rows[0];
+      if (!row) {
+        throw new Error(`User profile missing after update for user ${input.userId}`);
+      }
+      return mapProfileRow(row);
+    });
+  }
+
+  async getPasswordCredentials(userId: string): Promise<UserPasswordCredentialsRecord | null> {
+    const result = await queryDb<PasswordCredentialsRow>(
+      `
+      SELECT
+        u.id AS user_id,
+        u.email::text AS email,
+        p.full_name,
+        u.password_hash,
+        u.firebase_uid,
+        u.account_status
+      FROM users u
+      JOIN user_profiles p ON p.user_id = u.id
+      WHERE u.id = $1 AND u.deleted_at IS NULL
+      LIMIT 1
+      `,
+      [userId],
+    );
+
+    const row = result.rows[0];
+    if (!row) {
+      return null;
+    }
+
+    return {
+      userId: row.user_id,
+      email: row.email,
+      fullName: row.full_name,
+      passwordHash: row.password_hash,
+      firebaseUid: row.firebase_uid,
+      accountStatus: row.account_status,
+    };
+  }
+
+  async getLatestPasswordChangeOtp(userId: string): Promise<PasswordChangeOtpRecord | null> {
+    const result = await queryDb<{
+      id: string;
+      user_id: string;
+      otp_hash: string;
+      attempts: number;
+      max_attempts: number;
+      expires_at: Date;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date;
+    }>(
+      `SELECT id, user_id, otp_hash, attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
+       FROM password_change_otps
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [userId],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.user_id,
+      otpHash: row.otp_hash,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      expiresAt: row.expires_at,
+      consumedAt: row.consumed_at,
+      invalidatedAt: row.invalidated_at,
+      createdAt: row.created_at,
+    };
+  }
+
+  async countRecentPasswordChangeOtps(userId: string, since: Date): Promise<number> {
+    const result = await queryDb<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM password_change_otps
+       WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL`,
+      [userId, since],
+    );
+    return Number(result.rows[0]?.count ?? '0');
+  }
+
+  async issuePasswordChangeOtp(params: {
+    userId: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string> {
+    return withTransaction(async (client) => {
+      await client.query(
+        `UPDATE password_change_otps
+         SET invalidated_at = NOW()
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+        [params.userId],
+      );
+
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO password_change_otps (user_id, otp_hash, max_attempts, expires_at)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id`,
+        [params.userId, params.otpHash, params.maxAttempts, params.expiresAt],
+      );
+
+      await insertAuditRow(client, {
+        actorUserId: params.userId,
+        targetUserId: params.userId,
+        action: 'USER_PASSWORD_CHANGE_OTP_REQUESTED',
+        entityType: 'PASSWORD_CHANGE_OTP',
+        entityId: inserted.rows[0].id,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+        requestId: params.requestId,
+      });
+
+      return inserted.rows[0].id;
+    });
+  }
+
+  async invalidatePasswordChangeOtpById(otpId: string): Promise<void> {
+    await queryDb(
+      `UPDATE password_change_otps
+       SET invalidated_at = NOW()
+       WHERE id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+      [otpId],
+    );
+  }
+
+  async verifyPasswordChangeOtpAndUpdatePassword(
+    input: VerifyPasswordChangeOtpInput,
+  ): Promise<PasswordChangeConsumeResult> {
+    return withTransaction(async (client) => {
+      const otpQuery = await client.query<{
+        id: string;
+        otp_hash: string;
+        attempts: number;
+        max_attempts: number;
+        expires_at: Date;
+      }>(
+        `SELECT id, otp_hash, attempts, max_attempts, expires_at
+         FROM password_change_otps
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [input.userId],
+      );
+
+      const otpRow = otpQuery.rows[0];
+      if (!otpRow) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      if (otpRow.attempts >= otpRow.max_attempts) {
+        return { status: 'TOO_MANY_ATTEMPTS' };
+      }
+
+      if (otpRow.expires_at.getTime() <= Date.now()) {
+        return { status: 'EXPIRED' };
+      }
+
+      if (!input.verifyHash(otpRow.otp_hash)) {
+        const nextAttempts = otpRow.attempts + 1;
+        await client.query(
+          `UPDATE password_change_otps
+           SET attempts = $2,
+               invalidated_at = CASE WHEN $2 >= max_attempts THEN NOW() ELSE invalidated_at END
+           WHERE id = $1`,
+          [otpRow.id, nextAttempts],
+        );
+        return {
+          status: nextAttempts >= otpRow.max_attempts ? 'TOO_MANY_ATTEMPTS' : 'INVALID_CODE',
+        };
+      }
+
+      const credRes = await client.query<PasswordCredentialsRow>(
+        `SELECT u.id AS user_id, u.email::text AS email, p.full_name, u.password_hash, u.firebase_uid, u.account_status
+         FROM users u
+         JOIN user_profiles p ON p.user_id = u.id
+         WHERE u.id = $1 AND u.deleted_at IS NULL
+         LIMIT 1`,
+        [input.userId],
+      );
+      const currentCreds = credRes.rows[0]
+        ? {
+            userId: credRes.rows[0].user_id,
+            email: credRes.rows[0].email,
+            fullName: credRes.rows[0].full_name,
+            passwordHash: credRes.rows[0].password_hash,
+            firebaseUid: credRes.rows[0].firebase_uid,
+            accountStatus: credRes.rows[0].account_status,
+          }
+        : null;
+
+      if (!currentCreds) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      const syncUpdate = input.onVerifiedBeforeCommit
+        ? await input.onVerifiedBeforeCommit(currentCreds)
+        : undefined;
+
+      await client.query(`UPDATE password_change_otps SET consumed_at = NOW() WHERE id = $1`, [
+        otpRow.id,
+      ]);
+
+      await client.query(
+        `UPDATE users
+         SET password_hash = COALESCE($2, password_hash),
+             firebase_uid = COALESCE($3, firebase_uid),
+             auth_provider = COALESCE($4, auth_provider)
+         WHERE id = $1 AND deleted_at IS NULL`,
+        [
+          input.userId,
+          input.newPasswordHash,
+          syncUpdate?.firebaseUid ?? null,
+          syncUpdate?.authProvider ?? null,
+        ],
+      );
+
+      const revokeResult = await client.query(
+        `UPDATE user_sessions
+         SET revoked_at = NOW()
+         WHERE user_id = $1
+           AND ($2::uuid IS NULL OR id <> $2::uuid)
+           AND revoked_at IS NULL`,
+        [input.userId, input.currentSessionId],
+      );
+
+      const revokedOtherSessionsCount = revokeResult.rowCount ?? 0;
+
+      await insertAuditRow(client, {
+        actorUserId: input.userId,
+        targetUserId: input.userId,
+        action: 'USER_PASSWORD_CHANGED',
+        entityType: 'USER',
+        entityId: input.userId,
+        metadata: {
+          revokedOtherSessionsCount,
+          otpVerified: true,
+          firebaseSynced: Boolean(syncUpdate?.firebaseUid ?? currentCreds.firebaseUid),
+        },
+        ipAddress: input.ipAddress,
+        userAgent: input.userAgent,
+        requestId: input.requestId,
+      });
+
+      return { status: 'VERIFIED', revokedOtherSessionsCount };
+    });
+  }
+
+  async changePasswordAndRevokeOtherSessions(
+    input: UpdatePasswordAndSessionsInput,
+  ): Promise<{ revokedOtherSessionsCount: number }> {
+    return withTransaction(async (client) => {
+      await client.query(
+        `
+        UPDATE users
+        SET password_hash = COALESCE($2, password_hash)
+        WHERE id = $1
+        `,
+        [input.userId, input.newPasswordHash],
+      );
+
+      const revokeResult = await client.query(
+        `
+        UPDATE user_sessions
+        SET revoked_at = NOW()
+        WHERE user_id = $1
+          AND ($2::uuid IS NULL OR id <> $2::uuid)
+          AND revoked_at IS NULL
+        `,
+        [input.userId, input.currentSessionId],
+      );
+
+      const revokedOtherSessionsCount = revokeResult.rowCount ?? 0;
+
+      await insertAuditRow(client, {
+        actorUserId: input.userId,
+        targetUserId: input.userId,
+        action: 'USER_PASSWORD_CHANGED',
+        entityType: 'USER',
+        entityId: input.userId,
+        metadata: {
+          revokedOtherSessionsCount,
+        },
+        ipAddress: input.ipAddress,
+        userAgent: input.userAgent,
+        requestId: input.requestId,
+      });
+
+      return { revokedOtherSessionsCount };
+    });
+  }
+
+  async countActiveSessions(userId: string): Promise<number> {
+    const result = await queryDb<{ total_count: string }>(
+      `
+      SELECT COUNT(*)::text AS total_count
+      FROM user_sessions
+      WHERE user_id = $1
+        AND revoked_at IS NULL
+        AND expires_at > NOW()
+        AND idle_expires_at > NOW()
+      `,
+      [userId],
+    );
+    return Number(result.rows[0]?.total_count ?? 0);
+  }
+
+  async listActiveSessions(userId: string): Promise<UserSessionRecord[]> {
+    const result = await queryDb<SessionRow>(
+      `
+      SELECT
+        id,
+        user_id,
+        host(ip_address) AS ip_address,
+        user_agent,
+        idle_expires_at,
+        expires_at,
+        revoked_at,
+        last_seen_at,
+        created_at
+      FROM user_sessions
+      WHERE user_id = $1
+        AND revoked_at IS NULL
+        AND expires_at > NOW()
+        AND idle_expires_at > NOW()
+      ORDER BY last_seen_at DESC, created_at DESC
+      `,
+      [userId],
+    );
+
+    return result.rows.map(mapSessionRow);
+  }
+
+  async findSessionForUser(userId: string, sessionId: string): Promise<UserSessionRecord | null> {
+    const result = await queryDb<SessionRow>(
+      `
+      SELECT
+        id,
+        user_id,
+        host(ip_address) AS ip_address,
+        user_agent,
+        idle_expires_at,
+        expires_at,
+        revoked_at,
+        last_seen_at,
+        created_at
+      FROM user_sessions
+      WHERE id = $1
+        AND user_id = $2
+      LIMIT 1
+      `,
+      [sessionId, userId],
+    );
+
+    const row = result.rows[0];
+    return row ? mapSessionRow(row) : null;
+  }
+
+  async revokeSessionForUser(
+    userId: string,
+    sessionId: string,
+    audit: AuditLogInput,
+  ): Promise<boolean> {
+    return withTransaction(async (client) => {
+      const result = await client.query(
+        `
+        UPDATE user_sessions
+        SET revoked_at = NOW()
+        WHERE id = $1
+          AND user_id = $2
+          AND revoked_at IS NULL
+        `,
+        [sessionId, userId],
+      );
+
+      if ((result.rowCount ?? 0) === 0) {
+        return false;
+      }
+
+      await insertAuditRow(client, audit);
+      return true;
+    });
+  }
+
+  async getNotificationPreferences(userId: string): Promise<NotificationPreferencesRecord> {
+    const result = await queryDb<NotificationPrefsRow>(
+      `
+      INSERT INTO user_notification_preferences (user_id)
+      VALUES ($1)
+      ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
+      RETURNING
+        user_id,
+        email_security_alerts,
+        email_account_activity,
+        email_delivery_notifications,
+        email_schedule_reminders,
+        updated_at
+      `,
+      [userId],
+    );
+
+    return mapNotificationPrefsRow(result.rows[0]!);
+  }
+
+  async upsertNotificationPreferences(
+    input: UpsertNotificationPreferencesInput,
+    audit: AuditLogInput,
+  ): Promise<NotificationPreferencesRecord> {
+    return withTransaction(async (client) => {
+      const existingResult = await client.query<NotificationPrefsRow>(
+        `
+        INSERT INTO user_notification_preferences (user_id)
+        VALUES ($1)
+        ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
+        RETURNING
+          user_id,
+          email_security_alerts,
+          email_account_activity,
+          email_delivery_notifications,
+          email_schedule_reminders,
+          updated_at
+        `,
+        [input.userId],
+      );
+
+      const current = existingResult.rows[0]!;
+      const nextAccountActivity = input.emailAccountActivity ?? current.email_account_activity;
+      const nextDelivery = input.emailDeliveryNotifications ?? current.email_delivery_notifications;
+      const nextReminders = input.emailScheduleReminders ?? current.email_schedule_reminders;
+
+      const updatedResult = await client.query<NotificationPrefsRow>(
+        `
+        UPDATE user_notification_preferences
+        SET email_security_alerts = TRUE,
+            email_account_activity = $2,
+            email_delivery_notifications = $3,
+            email_schedule_reminders = $4
+        WHERE user_id = $1
+        RETURNING
+          user_id,
+          email_security_alerts,
+          email_account_activity,
+          email_delivery_notifications,
+          email_schedule_reminders,
+          updated_at
+        `,
+        [input.userId, nextAccountActivity, nextDelivery, nextReminders],
+      );
+
+      await insertAuditRow(client, audit);
+      return mapNotificationPrefsRow(updatedResult.rows[0]!);
+    });
+  }
+
+  async listUserActivity(params: {
+    userId: string;
+    category?: 'ALL' | UserActivityCategory;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<UserActivityRecord> & { totalPages: number }> {
+    const actions: readonly string[] =
+      params.category === 'SECURITY'
+        ? SECURITY_ACTIVITY_ACTIONS
+        : params.category === 'ACCOUNT'
+          ? ACCOUNT_ACTIVITY_ACTIONS
+          : params.category === 'ADMIN'
+            ? ADMIN_ACTIVITY_ACTIONS
+            : USER_VISIBLE_ACTIVITY_ACTIONS;
+
+    const countResult = await queryDb<{ total_count: string }>(
+      `
+      SELECT COUNT(*)::text AS total_count
+      FROM admin_audit_logs
+      WHERE (target_user_id = $1 OR actor_user_id = $1)
+        AND action = ANY($2::text[])
+      `,
+      [params.userId, [...actions]],
+    );
+
+    const totalCount = Number(countResult.rows[0]?.total_count ?? 0);
+    const totalPages = Math.max(1, Math.ceil(totalCount / params.pageSize));
+    const offset = (params.page - 1) * params.pageSize;
+
+    const rowsResult = await queryDb<ActivityRow>(
+      `
+      SELECT id, action, metadata, created_at
+      FROM admin_audit_logs
+      WHERE (target_user_id = $1 OR actor_user_id = $1)
+        AND action = ANY($2::text[])
+      ORDER BY created_at DESC
+      LIMIT $3 OFFSET $4
+      `,
+      [params.userId, [...actions], params.pageSize, offset],
+    );
+
+    const items: UserActivityRecord[] = rowsResult.rows.map((row) => {
+      const formatted = formatUserSafeActivitySummary(row.action, row.metadata);
+      return {
+        id: row.id,
+        action: row.action,
+        category: formatted.category,
+        summary: formatted.summary,
+        createdAt: row.created_at,
+      };
+    });
+
+    return {
+      items,
+      totalCount,
+      page: params.page,
+      pageSize: params.pageSize,
+      totalPages,
+    };
+  }
+
+  async recordAuditLog(input: AuditLogInput): Promise<void> {
+    await queryDb(
+      `
+      INSERT INTO admin_audit_logs (
+        actor_user_id,
+        target_user_id,
+        action,
+        entity_type,
+        entity_id,
+        metadata,
+        ip_address,
+        user_agent,
+        request_id
+      )
+      VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::inet, $8, $9)
+      `,
+      [
+        input.actorUserId ?? null,
+        input.targetUserId ?? null,
+        input.action,
+        input.entityType,
+        input.entityId ?? null,
+        JSON.stringify(input.metadata ?? {}),
+        input.ipAddress ?? null,
+        input.userAgent ?? null,
+        input.requestId ?? null,
+      ],
+    );
+  }
+
+  async recordEmailDelivery(input: EmailDeliveryLogInput): Promise<void> {
+    await queryDb(
+      `
+      INSERT INTO email_delivery_logs (
+        user_id,
+        recipient_email,
+        category,
+        provider,
+        provider_message_id,
+        status,
+        error_message
+      )
+      VALUES ($1, $2, $3, 'brevo', $4, $5, $6)
+      `,
+      [
+        input.userId ?? null,
+        input.recipientEmail,
+        input.category,
+        input.providerMessageId ?? null,
+        input.status,
+        input.errorMessage ?? null,
+      ],
+    );
+  }
+
+  async getWhatsAppConnectionSummary(userId: string): Promise<{
+    status: 'CONNECTED' | 'EXPIRED' | 'ERROR';
+    displayPhoneNumber: string;
+  } | null> {
+    const result = await queryDb<{
+      connection_status: string;
+      display_phone_number: string;
+    }>(
+      `
+      SELECT connection_status, display_phone_number
+      FROM whatsapp_connections
+      WHERE user_id = $1
+        AND disconnected_at IS NULL
+      ORDER BY created_at DESC
+      LIMIT 1
+      `,
+      [userId],
+    );
+
+    const row = result.rows[0];
+    if (!row) {
+      return null;
+    }
+
+    if (
+      row.connection_status === 'CONNECTED' ||
+      row.connection_status === 'EXPIRED' ||
+      row.connection_status === 'ERROR'
+    ) {
+      return {
+        status: row.connection_status,
+        displayPhoneNumber: row.display_phone_number,
+      };
+    }
+
+    return null;
+  }
+
+  async getContactsCountSummary(userId: string): Promise<number> {
+    const result = await queryDbAsUser<{ total_contacts: string }>(
+      userId,
+      `
+      SELECT COUNT(*)::text AS total_contacts
+      FROM contacts
+      WHERE user_id = $1
+        AND is_active = TRUE
+      `,
+      [userId],
+    );
+    return Number(result.rows[0]?.total_contacts ?? 0);
+  }
+
+  async getMessageCountSummary(userId: string): Promise<{
+    scheduled: number;
+    sent: number;
+    failed: number;
+  }> {
+    const result = await queryDbAsUser<{
+      scheduled_count: string;
+      sent_count: string;
+      failed_count: string;
+    }>(
+      userId,
+      `
+      SELECT
+        COUNT(*) FILTER (WHERE status IN ('SCHEDULED', 'PROCESSING'))::text AS scheduled_count,
+        COUNT(*) FILTER (WHERE status IN ('SENT', 'DELIVERED', 'READ'))::text AS sent_count,
+        COUNT(*) FILTER (WHERE status = 'FAILED')::text AS failed_count
+      FROM scheduled_messages
+      WHERE user_id = $1
+      `,
+      [userId],
+    );
+    const row = result.rows[0];
+    return {
+      scheduled: Number(row?.scheduled_count ?? 0),
+      sent: Number(row?.sent_count ?? 0),
+      failed: Number(row?.failed_count ?? 0),
+    };
+  }
+}
+
+export const defaultUserDashboardRepository = new PgUserDashboardRepository();

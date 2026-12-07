@@ -1,0 +1,87 @@
+import { z } from 'zod';
+import { paginationQuerySchema } from './common.validator';
+
+export const approvalIdParamSchema = z.object({
+  approvalId: z.string().uuid('Invalid approval request ID'),
+});
+
+export const adminUserIdParamSchema = z.object({
+  userId: z.string().uuid('Invalid user ID'),
+});
+
+export const listApprovalsQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'ALL']).default('PENDING'),
+  search: z.string().trim().max(120).optional(),
+});
+
+export const approveRegistrationBodySchema = z.object({
+  internalNote: z
+    .string()
+    .trim()
+    .max(500, 'Internal note must be at most 500 characters')
+    .optional(),
+});
+
+export const rejectRegistrationBodySchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'A rejection reason of at least 3 characters is required')
+    .max(500, 'Rejection reason must be at most 500 characters'),
+  internalNote: z
+    .string()
+    .trim()
+    .max(500, 'Internal note must be at most 500 characters')
+    .optional(),
+});
+
+export const listUsersQuerySchema = paginationQuerySchema.extend({
+  status: z
+    .enum([
+      'ALL',
+      'EMAIL_VERIFICATION_PENDING',
+      'PENDING_APPROVAL',
+      'APPROVED',
+      'REJECTED',
+      'SUSPENDED',
+    ])
+    .default('ALL'),
+  search: z.string().trim().max(120).optional(),
+  sortBy: z.enum(['newest', 'oldest', 'name', 'lastLogin', 'status']).default('newest'),
+});
+
+export const suspendUserBodySchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'A suspension reason of at least 3 characters is required')
+    .max(500, 'Suspension reason must be at most 500 characters'),
+  internalNote: z
+    .string()
+    .trim()
+    .max(500, 'Internal note must be at most 500 characters')
+    .optional(),
+});
+
+export const reactivateUserBodySchema = z.object({
+  internalNote: z
+    .string()
+    .trim()
+    .max(500, 'Internal note must be at most 500 characters')
+    .optional(),
+});
+
+export const listAuditLogsQuerySchema = paginationQuerySchema.extend({
+  action: z.string().trim().max(80).optional(),
+  actorUserId: z.string().uuid('Invalid actorUserId').optional(),
+  targetUserId: z.string().uuid('Invalid targetUserId').optional(),
+  search: z.string().trim().max(120).optional(),
+});
+
+export type ListApprovalsQuery = z.infer<typeof listApprovalsQuerySchema>;
+export type ApproveRegistrationInput = z.infer<typeof approveRegistrationBodySchema>;
+export type RejectRegistrationInput = z.infer<typeof rejectRegistrationBodySchema>;
+export type ListUsersQuery = z.infer<typeof listUsersQuerySchema>;
+export type SuspendUserInput = z.infer<typeof suspendUserBodySchema>;
+export type ReactivateUserInput = z.infer<typeof reactivateUserBodySchema>;
+export type ListAuditLogsQuery = z.infer<typeof listAuditLogsQuerySchema>;

@@ -1,0 +1,44 @@
+import { z } from 'zod';
+
+const frontendEnvSchema = z.object({
+  VITE_APP_NAME: z.string().trim().min(1).default('WhatsApp Scheduler'),
+  VITE_API_BASE_URL: z.string().trim().url().default('http://localhost:4000/api/v1'),
+  VITE_FIREBASE_API_KEY: z.string().trim().min(1).optional(),
+  VITE_FIREBASE_AUTH_DOMAIN: z.string().trim().min(1).optional(),
+  VITE_FIREBASE_PROJECT_ID: z.string().trim().min(1).optional(),
+  VITE_FIREBASE_APP_ID: z.string().trim().min(1).optional(),
+  VITE_FIREBASE_STORAGE_BUCKET: z.string().trim().min(1).optional(),
+  VITE_FIREBASE_MESSAGING_SENDER_ID: z.string().trim().min(1).optional(),
+  VITE_META_APP_ID: z.string().trim().min(1).optional(),
+  VITE_META_CONFIG_ID: z.string().trim().min(1).optional(),
+  VITE_META_GRAPH_API_VERSION: z.string().trim().min(1).default('v22.0'),
+});
+
+export type FrontendEnv = z.infer<typeof frontendEnvSchema>;
+
+export function parseFrontendEnv(raw: Record<string, unknown>): FrontendEnv {
+  return frontendEnvSchema.parse({
+    VITE_APP_NAME: raw.VITE_APP_NAME || undefined,
+    VITE_API_BASE_URL: raw.VITE_API_BASE_URL || undefined,
+    VITE_FIREBASE_API_KEY: raw.VITE_FIREBASE_API_KEY || undefined,
+    VITE_FIREBASE_AUTH_DOMAIN: raw.VITE_FIREBASE_AUTH_DOMAIN || undefined,
+    VITE_FIREBASE_PROJECT_ID: raw.VITE_FIREBASE_PROJECT_ID || undefined,
+    VITE_FIREBASE_APP_ID: raw.VITE_FIREBASE_APP_ID || undefined,
+    VITE_FIREBASE_STORAGE_BUCKET: raw.VITE_FIREBASE_STORAGE_BUCKET || undefined,
+    VITE_FIREBASE_MESSAGING_SENDER_ID: raw.VITE_FIREBASE_MESSAGING_SENDER_ID || undefined,
+    VITE_META_APP_ID: raw.VITE_META_APP_ID || undefined,
+    VITE_META_CONFIG_ID: raw.VITE_META_CONFIG_ID || undefined,
+    VITE_META_GRAPH_API_VERSION: raw.VITE_META_GRAPH_API_VERSION || undefined,
+  });
+}
+
+export function isFirebaseClientConfigured(config: FrontendEnv = frontendEnv): boolean {
+  return Boolean(
+    config.VITE_FIREBASE_API_KEY &&
+    config.VITE_FIREBASE_AUTH_DOMAIN &&
+    config.VITE_FIREBASE_PROJECT_ID &&
+    config.VITE_FIREBASE_APP_ID,
+  );
+}
+
+export const frontendEnv: FrontendEnv = parseFrontendEnv(import.meta.env);

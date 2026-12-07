@@ -1,0 +1,51 @@
+{
+  "name": "@whatsapp-scheduler/backend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Backend REST API and integration layer for WhatsApp Scheduler SaaS",
+  "main": "dist/server.js",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/server.js",
+    "bootstrap:admin": "tsx src/scripts/bootstrapAdmin.ts",
+    "db:migrate": "tsx src/scripts/runMigrations.ts",
+    "db:migrate:status": "tsx src/scripts/runMigrations.ts --status",
+    "verify:contacts-pg": "tsx src/scripts/verifyContactsPg.ts",
+    "verify:messages-pg": "tsx src/scripts/verifyMessagesPg.ts",
+    "verify:scheduler-pg": "tsx src/scripts/verifySchedulerPg.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "argon2": "^0.45.2",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "firebase-admin": "^14.5.1",
+    "helmet": "^8.0.0",
+    "pg": "^8.13.3",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@types/cookie-parser": "^1.4.8",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.13.10",
+    "@types/pg": "^8.11.11",
+    "@types/supertest": "^6.0.2",
+    "eslint": "^9.22.0",
+    "globals": "^16.0.0",
+    "supertest": "^7.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "^3.0.9"
+  }
+}

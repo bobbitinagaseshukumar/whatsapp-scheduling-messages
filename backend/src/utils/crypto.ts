@@ -1,0 +1,136 @@
+import crypto from 'node:crypto';
+import argon2 from 'argon2';
+import { getRuntimeCsrfSecret, getRuntimeSessionSecret } from '../config/env';
+
+export async function hashPassword(plainPassword: string): Promise<string> {
+  return argon2.hash(plainPassword, {
+    type: argon2.argon2id,
+    memoryCost: 65536,
+    timeCost: 3,
+    parallelism: 1,
+  });
+}
+
+export async function verifyPassword(hash: string, plainPassword: string): Promise<boolean> {
+  try {
+    return await argon2.verify(hash, plainPassword);
+  } catch {
+    return false;
+  }
+}
+
+export function generateNumericOtp(digits = 6): string {
+  const max = 10 ** digits;
+  return crypto.randomInt(0, max).toString().padStart(digits, '0');
+}
+
+export function hashOtp(userId: string, purpose: string, otp: string): string {
+  return crypto
+    .createHmac('sha256', getRuntimeSessionSecret())
+    .update(`otp:${purpose}:${userId}:${otp}`)
+    .digest('hex');
+}
+
+export function verifyOtpHash(
+  expectedHash: string,
+  userId: string,
+  purpose: string,
+  candidateOtp: string,
+): boolean {
+  const candidateHash = hashOtp(userId, purpose, candidateOtp);
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  const candidateBuf = Buffer.from(candidateHash, 'hex');
+
+  if (expectedBuf.length !== candidateBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, candidateBuf);
+}
+
+export function generateOpaqueToken(bytes = 32): string {
+  return crypto.randomBytes(bytes).toString('base64url');
+}
+
+export function hashOpaqueToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function hashCsrfToken(token: string): string {
+  return crypto.createHmac('sha256', getRuntimeCsrfSecret()).update(token).digest('hex');
+}
+
+export function verifyCsrfTokenHash(expectedHash: string, candidateToken: string): boolean {
+  const candidateHash = hashCsrfToken(candidateToken);
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  const candidateBuf = Buffer.from(candidateHash, 'hex');
+  if (expectedBuf.length !== candidateBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, candidateBuf);
+}
+
+export interface AuthContextTokenPayload {
+  userId: string;
+  purpose: 'STATUS_CONTEXT';
+  exp: number;
+}
+
+export function signAuthContextToken(userId: string, ttlSeconds = 3600): string {
+  const payload: AuthContextTokenPayload = {
+    userId,
+    purpose: 'STATUS_CONTEXT',
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', getRuntimeSessionSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${signature}`;
+}
+
+export function verifyAuthContextToken(token: string): AuthContextTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+
+  const [encoded, providedSig] = parts;
+  if (!encoded || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getRuntimeSessionSecret())
+    .update(encoded)
+    .digest('base64url');
+
+  const expectedBuf = Buffer.from(expectedSig);
+  const providedBuf = Buffer.from(providedSig);
+  if (expectedBuf.length !== providedBuf.length) return null;
+  if (!crypto.timingSafeEqual(expectedBuf, providedBuf)) return null;
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8'),
+    ) as AuthContextTokenPayload;
+
+    if (
+      parsed.purpose !== 'STATUS_CONTEXT' ||
+      typeof parsed.userId !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function maskEmail(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!local || !domain) return '***';
+  if (local.length <= 2) {
+    return `${local[0] ?? '*'}***@${domain}`;
+  }
+  return `${local.slice(0, 2)}***@${domain}`;
+}

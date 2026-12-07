@@ -1,0 +1,336 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiClientError } from '../src/api/client';
+import App from '../src/App';
+import { firebaseClient } from '../src/integrations/firebaseClient';
+import { authService } from '../src/services/authService';
+
+vi.mock('../src/integrations/firebaseClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/integrations/firebaseClient')>();
+  return {
+    ...actual,
+    firebaseClient: {
+      isConfigured: vi.fn(() => false),
+      registerWithEmailPassword: vi.fn(),
+      signInWithEmailPassword: vi.fn(),
+      reauthenticateWithPassword: vi.fn(),
+      refreshSessionAfterPasswordChange: vi.fn(),
+      getCurrentIdToken: vi.fn(async () => null),
+      signOut: vi.fn(async () => undefined),
+    },
+  };
+});
+
+vi.mock('../src/services/authService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/authService')>();
+  return {
+    ...actual,
+    authService: {
+      register: vi.fn(),
+      verifyEmail: vi.fn(),
+      resendVerification: vi.fn(),
+      login: vi.fn(),
+      logout: vi.fn(),
+      getMe: vi.fn(),
+      getAccountStatus: vi.fn(),
+      forgotPassword: vi.fn(),
+      resetPassword: vi.fn(),
+    },
+  };
+});
+
+const mockedAuthService = vi.mocked(authService);
+const mockedFirebaseClient = vi.mocked(firebaseClient);
+
+describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedFirebaseClient.isConfigured.mockReturnValue(false);
+    mockedFirebaseClient.getCurrentIdToken.mockResolvedValue(null);
+    mockedFirebaseClient.signOut.mockResolvedValue();
+    mockedAuthService.getMe.mockRejectedValue(
+      new ApiClientError({ status: 401, code: 'UNAUTHORIZED', message: 'Not authenticated' }),
+    );
+  });
+
+  it('redirects unauthenticated visitors from /dashboard to /login', async () => {
+    window.history.pushState({}, '', '/dashboard');
+    render(<App />);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Sign in to your account' }),
+    ).toBeInTheDocument();
+  });
+
+  it('validates registration fields, registers user, and shows email failure warning when delivery fails', async () => {
+    const user = userEvent.setup();
+    mockedAuthService.register.mockResolvedValue({
+      userId: 'u-1',
+      emailMasked: 'ja***@example.com',
+      accountStatus: 'EMAIL_VERIFICATION_PENDING',
+      emailSent: false,
+      emailDeliveryStatus: 'FAILED',
+      message:
+        'Account created, but we could not deliver the verification email right now. Please use Resend Code to retry.',
+    });
+
+    window.history.pushState({}, '', '/register');
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Create Account' }));
+    expect(await screen.findByText(/Full name must be at least 2 characters/i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Full name'), 'Jane Doe');
+    await user.type(screen.getByLabelText('Email address'), 'jane@example.com');
+    await user.type(screen.getByLabelText('Password'), 'StrongPass!123');
+    await user.type(screen.getByLabelText('Confirm password'), 'StrongPass!123');
+    await user.click(screen.getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(await screen.findByRole('heading', { name: 'Verify your email' })).toBeInTheDocument();
+    expect(screen.getByText(/could not deliver the verification email/i)).toBeInTheDocument();
+  });
+
+  it('verifies 6-digit OTP and navigates to /account-pending, refreshing live approval state', async () => {
+    const user = userEvent.setup();
+    mockedAuthService.register.mockResolvedValue({
+      userId: 'u-2',
+      emailMasked: 'ma***@example.com',
+      accountStatus: 'EMAIL_VERIFICATION_PENDING',
+      emailSent: true,
+      emailDeliveryStatus: 'SENT',
+      message: 'Account created. Please check your email for the 6-digit verification code.',
+    });
+    mockedAuthService.verifyEmail.mockResolvedValue({
+      accountStatus: 'PENDING_APPROVAL',
+      emailVerified: true,
+      emailMasked: 'ma***@example.com',
+      emailNotificationSent: true,
+      message: 'Your email has been verified. Your account is waiting for administrator approval.',
+    });
+    mockedAuthService.getAccountStatus
+      .mockResolvedValueOnce({
+        accountStatus: 'PENDING_APPROVAL',
+        emailVerified: true,
+        emailMasked: 'ma***@example.com',
+        fullName: 'Mark',
+      })
+      .mockResolvedValueOnce({
+        accountStatus: 'APPROVED',
+        emailVerified: true,
+        emailMasked: 'ma***@example.com',
+        fullName: 'Mark',
+      });
+
+    window.history.pushState({}, '', '/register');
+    render(<App />);
+
+    await user.type(screen.getByLabelText('Full name'), 'Mark');
+    await user.type(screen.getByLabelText('Email address'), 'mark@example.com');
+    await user.type(screen.getByLabelText('Password'), 'StrongPass!123');
+    await user.type(screen.getByLabelText('Confirm password'), 'StrongPass!123');
+    await user.click(screen.getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(await screen.findByRole('heading', { name: 'Verify your email' })).toBeInTheDocument();
+
+    for (let i = 1; i <= 6; i++) {
+      await user.type(screen.getByLabelText(`Digit ${i} of 6`), String(i));
+    }
+    await user.click(screen.getByRole('button', { name: 'Verify Email' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Waiting for Administrator Approval' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Your email has been verified\. Your account is waiting for administrator approval\./i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Refresh Status' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Your account has been approved' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Proceed to Login' })).toBeInTheDocument();
+  });
+
+  it('handles login states (pending, rejected, suspended, approved) and logout cleanly', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    mockedAuthService.login.mockRejectedValueOnce(
+      new ApiClientError({
+        status: 403,
+        code: 'ACCOUNT_REJECTED',
+        message: 'Your account registration was not approved.',
+      }),
+    );
+
+    await user.type(screen.getByLabelText('Email address'), 'user@example.com');
+    await user.type(screen.getByLabelText('Password'), 'StrongPass!123');
+    await user.click(screen.getByRole('button', { name: 'Login' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Account Application Not Approved' }),
+    ).toBeInTheDocument();
+
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+    mockedAuthService.login.mockResolvedValueOnce({
+      authenticated: true,
+      user: {
+        id: 'u-approved',
+        email: 'approved@example.com',
+        fullName: 'Approved User',
+        role: 'USER',
+        accountStatus: 'APPROVED',
+        emailVerified: true,
+      },
+      csrfToken: 'csrf-token-123',
+    });
+    mockedAuthService.logout.mockResolvedValue();
+
+    await user.type(screen.getByLabelText('Email address'), 'approved@example.com');
+    await user.type(screen.getByLabelText('Password'), 'StrongPass!123');
+    await user.click(screen.getByRole('button', { name: 'Login' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'User Dashboard Overview' }),
+    ).toBeInTheDocument();
+
+    const logoutButtons = screen.getAllByRole('button', { name: 'Logout' });
+    await user.click(logoutButtons[0]!);
+    await waitFor(() => {
+      expect(mockedAuthService.logout).toHaveBeenCalledWith('csrf-token-123');
+    });
+  });
+
+  it('supports forgot-password and reset-password flows', async () => {
+    const user = userEvent.setup();
+    mockedAuthService.forgotPassword.mockResolvedValue({
+      message: 'If an account exists for that email address, a password reset code has been sent.',
+    });
+    mockedAuthService.resetPassword.mockResolvedValue({
+      message: 'Your password has been updated. You can now sign in with your new password.',
+      notificationSent: true,
+    });
+
+    window.history.pushState({}, '', '/forgot-password');
+    render(<App />);
+
+    await user.type(screen.getByLabelText('Email address'), 'reset@example.com');
+    await user.click(screen.getByRole('button', { name: 'Send Recovery Code' }));
+
+    expect(
+      await screen.findByText(/If an account exists for that email address/i),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Enter Reset Code' }));
+
+    expect(await screen.findByRole('heading', { name: 'Reset your password' })).toBeInTheDocument();
+    for (let i = 1; i <= 6; i++) {
+      await user.type(screen.getByLabelText(`Digit ${i} of 6`), '9');
+    }
+    await user.type(screen.getByLabelText('New password'), 'UpdatedStrong!999');
+    await user.type(screen.getByLabelText('Confirm new password'), 'UpdatedStrong!999');
+    await user.click(screen.getByRole('button', { name: 'Update Password' }));
+
+    expect(await screen.findByText(/Your password has been updated\./i)).toBeInTheDocument();
+  });
+
+  it('registers with Firebase SDK idToken and cleans up unlinked Firebase user if backend registration fails', async () => {
+    const user = userEvent.setup();
+    const cleanupSpy = vi.fn(async () => undefined);
+    mockedFirebaseClient.isConfigured.mockReturnValue(true);
+    mockedFirebaseClient.registerWithEmailPassword.mockResolvedValue({
+      uid: 'fb-new-user',
+      idToken: 'fake-firebase-id-token-123456',
+      cleanupUnlinkedUser: cleanupSpy,
+    });
+    mockedAuthService.register.mockRejectedValueOnce(
+      new ApiClientError({ status: 500, code: 'DB_DOWN', message: 'Temporary database error' }),
+    );
+
+    window.history.pushState({}, '', '/register');
+    render(<App />);
+
+    await user.type(screen.getByLabelText('Full name'), 'Firebase User');
+    await user.type(screen.getByLabelText('Email address'), 'fbuser@example.com');
+    await user.type(screen.getByLabelText('Password'), 'StrongPass!123');
+    await user.type(screen.getByLabelText('Confirm password'), 'StrongPass!123');
+    await user.click(screen.getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(await screen.findByText('Temporary database error')).toBeInTheDocument();
+    expect(cleanupSpy).toHaveBeenCalledTimes(1);
+
+    mockedAuthService.register.mockResolvedValueOnce({
+      userId: 'u-fb-1',
+      emailMasked: 'fb***@example.com',
+      accountStatus: 'EMAIL_VERIFICATION_PENDING',
+      emailSent: true,
+      emailDeliveryStatus: 'SENT',
+      message: 'Account created. Please check your email for the 6-digit verification code.',
+    });
+    await user.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    expect(await screen.findByRole('heading', { name: 'Verify your email' })).toBeInTheDocument();
+    expect(mockedAuthService.register).toHaveBeenLastCalledWith({
+      fullName: 'Firebase User',
+      email: 'fbuser@example.com',
+      firebaseIdToken: 'fake-firebase-id-token-123456',
+      acceptTerms: true,
+    });
+  });
+
+  it('supports Firebase login, legacy user fallback migration, and dual backend + Firebase logout', async () => {
+    const user = userEvent.setup();
+    mockedFirebaseClient.isConfigured.mockReturnValue(true);
+    mockedFirebaseClient.signInWithEmailPassword
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Not in Firebase'), { code: 'auth/user-not-found' }),
+      )
+      .mockResolvedValueOnce('migrated-firebase-id-token');
+
+    mockedAuthService.login.mockResolvedValueOnce({
+      authenticated: true,
+      migratedToFirebase: true,
+      user: {
+        id: 'u-legacy',
+        email: 'legacy@example.com',
+        fullName: 'Legacy User',
+        role: 'USER',
+        accountStatus: 'APPROVED',
+        emailVerified: true,
+      },
+      csrfToken: 'legacy-csrf-token',
+    });
+    mockedAuthService.logout.mockResolvedValue();
+
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    await user.type(screen.getByLabelText('Email address'), 'legacy@example.com');
+    await user.type(screen.getByLabelText('Password'), 'LegacyPass!123');
+    await user.click(screen.getByRole('button', { name: 'Login' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'User Dashboard Overview' }),
+    ).toBeInTheDocument();
+    expect(mockedAuthService.login).toHaveBeenCalledWith({
+      email: 'legacy@example.com',
+      password: 'LegacyPass!123',
+      rememberMe: false,
+    });
+    expect(mockedFirebaseClient.signInWithEmailPassword).toHaveBeenCalledTimes(2);
+
+    const logoutButtons = screen.getAllByRole('button', { name: 'Logout' });
+    await user.click(logoutButtons[0]!);
+    await waitFor(() => {
+      expect(mockedAuthService.logout).toHaveBeenCalledWith('legacy-csrf-token');
+      expect(mockedFirebaseClient.signOut).toHaveBeenCalled();
+    });
+  });
+});

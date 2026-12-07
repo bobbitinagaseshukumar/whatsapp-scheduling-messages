@@ -1,0 +1,36 @@
+{
+  "name": "whatsapp-scheduler-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-user WhatsApp Message Scheduling SaaS platform using Official Meta WhatsApp Business Platform, Supabase PostgreSQL, Express, React, and n8n.",
+  "workspaces": [
+    "frontend",
+    "backend"
+  ],
+  "scripts": {
+    "dev": "concurrently --names \"WEB,API\" --prefix-colors \"green,blue\" \"npm run dev:frontend\" \"npm run dev:backend\"",
+    "dev:frontend": "npm --workspace=frontend run dev",
+    "dev:backend": "npm --workspace=backend run dev",
+    "build": "npm --workspace=backend run build && npm --workspace=frontend run build",
+    "build:frontend": "npm --workspace=frontend run build",
+    "build:backend": "npm --workspace=backend run build",
+    "typecheck": "npm --workspace=backend run typecheck && npm --workspace=frontend run typecheck",
+    "lint": "npm --workspace=backend run lint && npm --workspace=frontend run lint",
+    "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json,css,md}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,cjs,json,css,md}\"",
+    "test": "npm --workspace=backend run test && npm --workspace=frontend run test",
+    "sync:edge": "node scripts/sync-edge-shared.mjs",
+    "db:migrate": "npm --workspace=backend run db:migrate",
+    "db:migrate:status": "npm --workspace=backend run db:migrate:status",
+    "verify:scheduler-pg": "npm --workspace=backend run verify:scheduler-pg",
+    "verify": "npm run typecheck && npm run lint && npm run format:check && npm run test && npm run build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "prettier": "^3.5.3"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

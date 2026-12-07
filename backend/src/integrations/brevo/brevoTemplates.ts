@@ -1,0 +1,255 @@
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function wrapEmailLayout(title: string, bodyHtml: string): string {
+  const safeTitle = escapeHtml(title);
+  return `<!doctype html>
+<html lang="en">
+  <body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
+            <tr>
+              <td style="padding:24px 28px;background-color:#0f172a;color:#ffffff;">
+                <span style="display:inline-block;padding:4px 10px;border-radius:999px;background-color:#16a34a;font-size:12px;font-weight:600;">WhatsApp Scheduler</span>
+                <h1 style="margin:14px 0 0;font-size:20px;line-height:1.3;font-weight:700;">${safeTitle}</h1>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:28px;font-size:15px;line-height:1.6;color:#334155;">
+                ${bodyHtml}
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:18px 28px;border-top:1px solid #e2e8f0;background-color:#f8fafc;font-size:12px;line-height:1.5;color:#64748b;">
+                This automated security notification was sent by WhatsApp Scheduler. If you need assistance, please use the Support &amp; Contact section inside the application.
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+}
+
+export interface RenderedEmailTemplate {
+  subject: string;
+  htmlContent: string;
+  textContent: string;
+}
+
+export function buildRegistrationVerificationEmail(params: {
+  fullName: string;
+  otp: string;
+  expiryMinutes: number;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeOtp = escapeHtml(params.otp);
+  const subject = 'Verify your email address — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Verify your email address',
+      `<p>Hello ${safeName},</p>
+       <p>Thank you for registering with <strong>WhatsApp Scheduler</strong>. Use the one-time verification code below to confirm control of your email address:</p>
+       <div style="margin:24px 0;padding:18px;border-radius:12px;background-color:#f0fdf4;border:1px solid #bbf7d0;text-align:center;">
+         <span style="font-size:30px;font-weight:700;letter-spacing:8px;color:#15803d;">${safeOtp}</span>
+       </div>
+       <p>This code expires in <strong>${params.expiryMinutes} minutes</strong>. Never share this code with anyone.</p>
+       <p style="font-size:13px;color:#64748b;">If you did not create this account, you can safely ignore this message.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler verification code is: ${params.otp}\n\nThis code expires in ${params.expiryMinutes} minutes. Never share this code with anyone.\nIf you did not create this account, please ignore this email.`,
+  };
+}
+
+export function buildEmailVerifiedSuccessEmail(params: {
+  fullName: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  return {
+    subject: 'Email address verified — WhatsApp Scheduler',
+    htmlContent: wrapEmailLayout(
+      'Email Verified Successfully',
+      `<p>Hello ${safeName},</p>
+       <p>Your email address has been verified successfully.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour email address has been verified successfully.`,
+  };
+}
+
+export function buildAccountPendingApprovalEmail(params: {
+  fullName: string;
+}): RenderedEmailTemplate {
+  return buildEmailVerifiedPendingApprovalEmail(params);
+}
+
+export function buildEmailVerifiedPendingApprovalEmail(params: {
+  fullName: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const subject = 'Email verified — Account awaiting administrator approval';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Email verified & pending review',
+      `<p>Hello ${safeName},</p>
+       <p>Your email address has been verified successfully.</p>
+       <p>Your account is now in the <strong>Pending Approval</strong> queue. An authorized administrator will review your registration before dashboard scheduling access is enabled.</p>
+       <p>You will receive another email notification once your account review is complete.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour email address has been verified successfully.\nYour account is now waiting for administrator approval. You will receive an email once an administrator reviews your registration.`,
+  };
+}
+
+export function buildAccountApprovedEmail(params: { fullName: string }): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const subject = 'Your WhatsApp Scheduler account has been approved';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Account Approved',
+      `<p>Hello ${safeName},</p>
+       <p>Your <strong>WhatsApp Scheduler</strong> account has been approved by an administrator.</p>
+       <p>You may now log in to access your private workspace and authorize an eligible WhatsApp Business account via Meta.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler account has been approved. You may now log in to access your dashboard.`,
+  };
+}
+
+export function buildAccountRejectedEmail(params: {
+  fullName: string;
+  reason?: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const reasonBlock = params.reason
+    ? `<p><strong>Note:</strong> ${escapeHtml(params.reason)}</p>`
+    : '';
+  const subject = 'Update on your WhatsApp Scheduler registration';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Registration Decision',
+      `<p>Hello ${safeName},</p>
+       <p>We reviewed your registration request for WhatsApp Scheduler and could not approve the account at this time.</p>
+       ${reasonBlock}`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour registration request for WhatsApp Scheduler was not approved at this time.${params.reason ? `\nNote: ${params.reason}` : ''}`,
+  };
+}
+
+export function buildAccountSuspendedEmail(params: {
+  fullName: string;
+  reason?: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const reasonBlock = params.reason
+    ? `<p><strong>Reason:</strong> ${escapeHtml(params.reason)}</p>`
+    : '';
+  const subject = 'Important notice: Your WhatsApp Scheduler account has been suspended';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Account Suspended',
+      `<p>Hello ${safeName},</p>
+       <p>Your <strong>WhatsApp Scheduler</strong> account has been suspended by an administrator, and active sessions have been signed out.</p>
+       ${reasonBlock}
+       <p>Please contact support if you believe this action requires review.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler account has been suspended and active sessions were signed out.${params.reason ? `\nReason: ${params.reason}` : ''}\nPlease contact support if you believe this action requires review.`,
+  };
+}
+
+export function buildAccountReactivatedEmail(params: { fullName: string }): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const subject = 'Your WhatsApp Scheduler account has been reactivated';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Account Reactivated',
+      `<p>Hello ${safeName},</p>
+       <p>Your <strong>WhatsApp Scheduler</strong> account has been reactivated by an administrator.</p>
+       <p>You may now log in again to resume managing your workspace.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler account has been reactivated. You may now log in again.`,
+  };
+}
+
+export function buildPasswordResetOtpEmail(params: {
+  fullName: string;
+  otp: string;
+  expiryMinutes: number;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeOtp = escapeHtml(params.otp);
+  const subject = 'Password reset verification code — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Reset your password',
+      `<p>Hello ${safeName},</p>
+       <p>We received a request to reset your <strong>WhatsApp Scheduler</strong> password. Enter the verification code below to proceed:</p>
+       <div style="margin:24px 0;padding:18px;border-radius:12px;background-color:#f8fafc;border:1px solid #cbd5e1;text-align:center;">
+         <span style="font-size:30px;font-weight:700;letter-spacing:8px;color:#0f172a;">${safeOtp}</span>
+       </div>
+       <p>This code expires in <strong>${params.expiryMinutes} minutes</strong> and can only be used once.</p>
+       <p style="font-size:13px;color:#b91c1c;">Security notice: If you did not request a password reset, do not share this code and review your account security immediately.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler password reset code is: ${params.otp}\n\nThis code expires in ${params.expiryMinutes} minutes. If you did not request this reset, ignore this email and secure your account.`,
+  };
+}
+
+export function buildPasswordChangeOtpEmail(params: {
+  fullName: string;
+  otp: string;
+  expiryMinutes: number;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeOtp = escapeHtml(params.otp);
+  const subject = 'Confirm your password change — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Verify Password Change Request',
+      `<p>Hello ${safeName},</p>
+       <p>We received a request to change the password on your <strong>WhatsApp Scheduler</strong> account. Enter this one-time verification code to authorize the password update:</p>
+       <div style="margin:24px 0;padding:18px;border-radius:12px;background-color:#f8fafc;border:1px solid #cbd5e1;text-align:center;">
+         <span style="font-size:30px;font-weight:700;letter-spacing:8px;color:#0f172a;">${safeOtp}</span>
+       </div>
+       <p>This code expires in <strong>${params.expiryMinutes} minutes</strong> and can only be used once.</p>
+       <p style="font-size:13px;color:#b91c1c;">Security notice: If you did not initiate a password change, do not share this code and review your active sessions immediately.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler password change verification code is: ${params.otp}\n\nThis code expires in ${params.expiryMinutes} minutes and can only be used once. If you did not request this change, ignore this email and review your active sessions immediately.`,
+  };
+}
+
+export function buildPasswordChangedEmail(params: { fullName: string }): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const subject = 'Your password was changed — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Password Updated',
+      `<p>Hello ${safeName},</p>
+       <p>This confirmation lets you know that your WhatsApp Scheduler password was successfully updated and previous active sessions were revoked.</p>
+       <p style="font-size:13px;color:#b91c1c;">If you did not perform this change, please reset your password immediately or contact support.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler password was changed and previous active sessions were revoked. If you did not make this change, reset your password immediately.`,
+  };
+}
