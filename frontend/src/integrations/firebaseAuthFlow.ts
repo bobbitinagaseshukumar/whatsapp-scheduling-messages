@@ -1,4 +1,8 @@
-import type { LoginPayload, LoginResponse } from '../types/auth';
+import type { NavigateFunction } from 'react-router-dom';
+import { ApiClientError } from '../api/client';
+import { AUTH_ROUTES } from '../constants/routes';
+import { authService, maskEmailDisplay } from '../services/authService';
+import type { AuthUser, GoogleAuthResponse, LoginPayload, LoginResponse } from '../types/auth';
 import {
   firebaseClient,
   mapFirebaseClientErrorMessage,
@@ -70,5 +74,103 @@ export async function authenticateWithFirebaseAndBackend(params: {
     email: params.email,
     password: params.password,
     rememberMe: params.rememberMe,
+  });
+}
+
+/**
+ * Navigates to the matching account-status page when login or Google auth returns
+ * an unverified/pending/rejected/suspended state; returns `true` when handled.
+ */
+export function navigateForAccountStateError(
+  error: ApiClientError,
+  navigate: NavigateFunction,
+  email?: string,
+): boolean {
+  const masked = email ? maskEmailDisplay(email) : undefined;
+
+  if (error.code === 'EMAIL_NOT_VERIFIED') {
+    navigate(AUTH_ROUTES.VERIFY_EMAIL, {
+      state: {
+        email: email ?? '',
+        emailMasked: masked,
+        emailSent: false,
+        deliveryMessage:
+          'Your email address has not been verified yet. Enter your code or request a new OTP.',
+      },
+    });
+    return true;
+  }
+
+  if (error.code === 'ACCOUNT_PENDING_APPROVAL') {
+    navigate(AUTH_ROUTES.ACCOUNT_PENDING, {
+      state: masked ? { emailMasked: masked } : undefined,
+    });
+    return true;
+  }
+
+  if (error.code === 'ACCOUNT_REJECTED') {
+    navigate(AUTH_ROUTES.ACCOUNT_REJECTED);
+    return true;
+  }
+
+  if (error.code === 'ACCOUNT_SUSPENDED') {
+    navigate(AUTH_ROUTES.ACCOUNT_SUSPENDED);
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Shared Firebase Google Sign-In flow for `/login` and `/register`.
+ */
+export async function signInWithGoogleAndBackend(params: {
+  rememberMe?: boolean;
+  onAuthenticated: (user: AuthUser, csrfToken: string) => void;
+  navigate: NavigateFunction;
+  resolveAuthenticatedDestination: (user: AuthUser) => string;
+}): Promise<void> {
+  if (!firebaseClient.isConfigured()) {
+    throw new Error(
+      'Google sign-in is unavailable until Firebase web environment variables are configured.',
+    );
+  }
+
+  const googleAccount = await firebaseClient.signInWithGoogle(params.rememberMe);
+  if (!googleAccount) {
+    throw new Error(
+      'Google sign-in is unavailable until Firebase web environment variables are configured.',
+    );
+  }
+
+  let response: GoogleAuthResponse;
+  try {
+    response = await authService.googleAuth({
+      firebaseIdToken: googleAccount.idToken,
+      rememberMe: params.rememberMe,
+    });
+  } catch (error) {
+    await firebaseClient.signOut();
+    if (
+      error instanceof ApiClientError &&
+      navigateForAccountStateError(error, params.navigate, googleAccount.email)
+    ) {
+      return;
+    }
+    throw error;
+  }
+
+  if (response.authenticated) {
+    params.onAuthenticated(response.user, response.csrfToken);
+    params.navigate(params.resolveAuthenticatedDestination(response.user), { replace: true });
+    return;
+  }
+
+  await firebaseClient.signOut();
+  params.navigate(AUTH_ROUTES.ACCOUNT_PENDING, {
+    state: {
+      emailMasked: response.emailMasked,
+      message: response.message,
+    },
   });
 }

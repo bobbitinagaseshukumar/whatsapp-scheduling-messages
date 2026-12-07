@@ -85,6 +85,35 @@ class InMemoryAuthRepository implements AuthRepository {
     });
   }
 
+  async createGooglePendingApprovalUser(params: {
+    email: string;
+    firebaseUid: string;
+    fullName: string;
+  }): Promise<AuthUserRecord> {
+    const existing = await this.findActiveUserByEmail(params.email);
+    if (existing) {
+      throw new ConflictError('An account with this email address already exists.');
+    }
+
+    const user: AuthUserRecord = {
+      id: crypto.randomUUID(),
+      email: params.email.toLowerCase(),
+      passwordHash: null,
+      firebaseUid: params.firebaseUid,
+      authProvider: 'FIREBASE',
+      fullName: params.fullName,
+      role: 'USER',
+      accountStatus: ACCOUNT_STATUSES.PENDING_APPROVAL,
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      lastLoginAt: null,
+      deletedAt: null,
+      createdAt: new Date(),
+    };
+    this.users.push(user);
+    return user;
+  }
+
   async createRegisteredUserWithOtp(params: {
     email: string;
     passwordHash: string;
@@ -1155,6 +1184,65 @@ describe('Firebase Auth + Brevo OTP Integration & Distributed Recovery (Prompt 1
       .get('/api/v1/auth/me')
       .set('Authorization', 'Bearer bad-token-bypass-attempt');
     expect(spoofedBearerCheck.status).toBe(401);
+  });
+
+  it('registers new Google users into PENDING_APPROVAL and signs in approved Google users cleanly', async () => {
+    const firebaseAuth = new MockFirebaseAuthProvider();
+    const { app, repository } = createAuthTestHarness({ firebaseAuth });
+
+    firebaseAuth.issueToken('google-unverified-token-12345', {
+      uid: 'google-uid-unverified',
+      email: 'unverified-google@example.com',
+      emailVerified: false,
+      name: 'Unverified Google',
+    });
+    const unverifiedRes = await request(app).post('/api/v1/auth/google').send({
+      firebaseIdToken: 'google-unverified-token-12345',
+    });
+    expect(unverifiedRes.status).toBe(403);
+
+    firebaseAuth.issueToken('google-valid-token-1234567890', {
+      uid: 'google-uid-1',
+      email: 'google.user@example.com',
+      emailVerified: true,
+      name: 'Google User',
+    });
+
+    const agent = request.agent(app);
+    const firstSignInRes = await agent.post('/api/v1/auth/google').send({
+      firebaseIdToken: 'google-valid-token-1234567890',
+      rememberMe: true,
+    });
+    expect(firstSignInRes.status).toBe(201);
+    expect(firstSignInRes.body.data.authenticated).toBe(false);
+    expect(firstSignInRes.body.data.pendingApproval).toBe(true);
+    expect(firstSignInRes.body.data.accountStatus).toBe(ACCOUNT_STATUSES.PENDING_APPROVAL);
+
+    const statusRes = await agent.get('/api/v1/auth/account-status');
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.data.accountStatus).toBe(ACCOUNT_STATUSES.PENDING_APPROVAL);
+    expect(statusRes.body.data.emailVerified).toBe(true);
+
+    const pendingAgainRes = await agent.post('/api/v1/auth/google').send({
+      firebaseIdToken: 'google-valid-token-1234567890',
+    });
+    expect(pendingAgainRes.status).toBe(403);
+    expect(pendingAgainRes.body.error.code).toBe('ACCOUNT_PENDING_APPROVAL');
+
+    repository.users[0]!.accountStatus = ACCOUNT_STATUSES.APPROVED;
+
+    const approvedSignInRes = await agent.post('/api/v1/auth/google').send({
+      firebaseIdToken: 'google-valid-token-1234567890',
+      rememberMe: true,
+    });
+    expect(approvedSignInRes.status).toBe(200);
+    expect(approvedSignInRes.body.data.authenticated).toBe(true);
+    expect(approvedSignInRes.body.data.user.email).toBe('google.user@example.com');
+    expect(approvedSignInRes.body.data.csrfToken).toBeTruthy();
+
+    const meRes = await agent.get('/api/v1/auth/me');
+    expect(meRes.status).toBe(200);
+    expect(meRes.body.data.user.email).toBe('google.user@example.com');
   });
 });
 

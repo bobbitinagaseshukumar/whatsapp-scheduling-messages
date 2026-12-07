@@ -51,6 +51,12 @@ export function createAuthRouter(authService: AuthService = defaultAuthService):
     validateRequest({ body: firebaseSessionBodySchema }),
     controller.firebaseSession,
   );
+  router.post(
+    '/google',
+    strictAuthLimiter,
+    validateRequest({ body: firebaseSessionBodySchema }),
+    controller.googleAuth,
+  );
   router.post('/logout', csrfMiddleware, controller.logout);
   router.get('/me', requireAuth, controller.me);
   router.get('/account-status', controller.accountStatus);

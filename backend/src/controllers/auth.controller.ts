@@ -177,6 +177,63 @@ export function createAuthController(authService: AuthService = defaultAuthServi
       }
     },
 
+    googleAuth: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const input = req.body as FirebaseSessionInput;
+        const outcome = await authService.authenticateWithGoogle(
+          {
+            firebaseIdToken: input.firebaseIdToken ?? extractBearerToken(req) ?? '',
+            rememberMe: input.rememberMe,
+          },
+          getRequestMeta(req),
+        );
+
+        if (outcome.authenticated) {
+          const maxAge = Math.max(0, outcome.sessionExpiresAt.getTime() - Date.now());
+          res.cookie(SESSION_COOKIE_NAME, outcome.sessionToken, {
+            ...getBaseCookieOptions(),
+            maxAge,
+          });
+          res.clearCookie(AUTH_CONTEXT_COOKIE_NAME, getBaseCookieOptions());
+
+          res.status(200).json({
+            success: true,
+            data: {
+              authenticated: true,
+              user: outcome.user,
+              csrfToken: outcome.csrfToken,
+            },
+          });
+          return;
+        }
+
+        res.cookie(AUTH_CONTEXT_COOKIE_NAME, outcome.statusContextToken, {
+          ...getBaseCookieOptions(),
+          maxAge: 3600_000,
+        });
+
+        res.status(201).json({
+          success: true,
+          data: {
+            authenticated: false,
+            pendingApproval: true,
+            accountStatus: outcome.accountStatus,
+            emailMasked: outcome.emailMasked,
+            emailNotificationSent: outcome.emailNotificationSent,
+            message: outcome.message,
+          },
+        });
+      } catch (error) {
+        if (error instanceof AuthAccountStateError && error.statusContextToken) {
+          res.cookie(AUTH_CONTEXT_COOKIE_NAME, error.statusContextToken, {
+            ...getBaseCookieOptions(),
+            maxAge: 3600_000,
+          });
+        }
+        next(error);
+      }
+    },
+
     logout: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
         await authService.logout(req.actor, getRequestMeta(req));

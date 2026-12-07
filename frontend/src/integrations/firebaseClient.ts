@@ -6,9 +6,11 @@ import {
   deleteUser,
   EmailAuthProvider,
   getAuth,
+  GoogleAuthProvider,
   reauthenticateWithCredential,
   setPersistence,
   signInWithEmailAndPassword,
+  signInWithPopup,
   signOut as firebaseSignOut,
   updateProfile,
   type Auth,
@@ -74,6 +76,16 @@ export function mapFirebaseClientErrorMessage(error: unknown, fallback: string):
       return 'Too many failed attempts. Please try again later.';
     case 'auth/network-request-failed':
       return 'Unable to reach authentication service. Check your connection and try again.';
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in was canceled before completion.';
+    case 'auth/popup-blocked':
+      return 'Browser blocked the Google sign-in pop-up. Allow pop-ups and try again.';
+    case 'auth/cancelled-popup-request':
+      return 'Another Google sign-in window is already open.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in method.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized in Firebase Authentication settings.';
     default:
       return error instanceof Error && error.message ? error.message : fallback;
   }
@@ -143,6 +155,37 @@ export const firebaseClient = {
 
     const credential = await signInWithEmailAndPassword(auth, params.email, params.password);
     return credential.user.getIdToken(true);
+  },
+
+  async signInWithGoogle(rememberMe = false): Promise<{
+    uid: string;
+    email: string;
+    fullName: string;
+    idToken: string;
+  } | null> {
+    const auth = getFirebaseAuthInstance();
+    if (!auth) return null;
+
+    await setPersistence(
+      auth,
+      rememberMe ? browserLocalPersistence : browserSessionPersistence,
+    ).catch(() => undefined);
+
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+
+    try {
+      const credential = await signInWithPopup(auth, provider);
+      const idToken = await credential.user.getIdToken(true);
+      return {
+        uid: credential.user.uid,
+        email: credential.user.email ?? '',
+        fullName: credential.user.displayName ?? '',
+        idToken,
+      };
+    } catch (error) {
+      throw new Error(mapFirebaseClientErrorMessage(error, 'Google sign-in failed.'));
+    }
   },
 
   async reauthenticateWithPassword(currentPassword: string): Promise<string | null> {

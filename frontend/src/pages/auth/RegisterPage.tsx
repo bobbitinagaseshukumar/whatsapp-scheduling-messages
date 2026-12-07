@@ -1,20 +1,30 @@
 import { zodResolver } from '@hookform/resolvers/zod';
+import { MailCheck } from 'lucide-react';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiClientError } from '../../api/client';
-import { AuthLayout, PasswordInput, PasswordStrengthIndicator } from '../../components/auth';
+import {
+  AuthLayout,
+  GoogleAuthButton,
+  PasswordInput,
+  PasswordStrengthIndicator,
+} from '../../components/auth';
 import { Button, Input } from '../../components/common';
-import { AUTH_ROUTES, PUBLIC_ROUTES } from '../../constants/routes';
+import { ADMIN_ROUTES, AUTH_ROUTES, PUBLIC_ROUTES, USER_ROUTES } from '../../constants/routes';
+import { useAuth } from '../../hooks/useAuth';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { signInWithGoogleAndBackend } from '../../integrations/firebaseAuthFlow';
 import { firebaseClient, type FirebaseRegistrationHandle } from '../../integrations/firebaseClient';
 import { registerFormSchema, type RegisterFormValues } from '../../schemas/authSchemas';
 import { authService, maskEmailDisplay } from '../../services/authService';
 
 export function RegisterPage() {
   const navigate = useNavigate();
+  const { setAuthenticatedSession } = useAuth();
   const [serverError, setServerError] = useState<string | null>(null);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
   usePageMeta({
     title: 'Create Account — WhatsApp Scheduler',
@@ -102,24 +112,61 @@ export function RegisterPage() {
     }
   };
 
+  const handleGoogleSignUp = async () => {
+    setServerError(null);
+    setPendingVerificationEmail(null);
+    setIsGoogleLoading(true);
+    try {
+      await signInWithGoogleAndBackend({
+        rememberMe: false,
+        onAuthenticated: setAuthenticatedSession,
+        navigate,
+        resolveAuthenticatedDestination: (user) =>
+          user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+            ? ADMIN_ROUTES.DASHBOARD
+            : USER_ROUTES.DASHBOARD,
+      });
+    } catch (error) {
+      setServerError(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to register with Google right now. Please try again.',
+      );
+    } finally {
+      setIsGoogleLoading(false);
+    }
+  };
+
   return (
     <AuthLayout
+      badgeText="Start with protected access"
       title="Create your account"
-      subtitle="Register with your email address. Email verification and administrator approval are required before access."
+      subtitle="Sign up with Google or email. Email OTP verification and administrator approval are required before access."
       footer={
-        <p>
-          Already have an account?{' '}
-          <Link to={AUTH_ROUTES.LOGIN} className="font-semibold text-brand-700 hover:underline">
-            Sign in
-          </Link>
-        </p>
+        <div className="space-y-1.5">
+          <p>
+            Already have an account?{' '}
+            <Link to={AUTH_ROUTES.LOGIN} className="font-semibold text-brand-700 hover:underline">
+              Sign in
+            </Link>
+          </p>
+          <p className="text-xs text-slate-500">
+            Already registered?{' '}
+            <Link
+              to={AUTH_ROUTES.VERIFY_EMAIL}
+              className="font-medium text-brand-700 hover:underline"
+            >
+              Verify email OTP
+            </Link>
+          </p>
+        </div>
       }
     >
-      <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-4">
+      <div className="space-y-5">
         {serverError && (
           <div
             role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-3 text-sm text-rose-800"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-3 text-sm text-rose-800"
           >
             <p>{serverError}</p>
             {pendingVerificationEmail && (
@@ -134,7 +181,7 @@ export function RegisterPage() {
                     },
                   })
                 }
-                className="mt-2 text-xs font-semibold text-rose-900 underline cursor-pointer"
+                className="mt-2 cursor-pointer text-xs font-semibold text-rose-900 underline"
               >
                 Go to email verification
               </button>
@@ -142,71 +189,101 @@ export function RegisterPage() {
           </div>
         )}
 
-        <Input
-          label="Full name"
-          type="text"
-          autoComplete="name"
-          placeholder="Jane Doe"
-          error={errors.fullName?.message}
-          {...register('fullName')}
+        <GoogleAuthButton
+          label="Continue with Google"
+          isLoading={isGoogleLoading}
+          disabled={isSubmitting}
+          onClick={() => void handleGoogleSignUp()}
         />
 
-        <Input
-          label="Email address"
-          type="email"
-          autoComplete="email"
-          placeholder="jane@company.com"
-          error={errors.email?.message}
-          {...register('email')}
-        />
+        <div className="relative flex items-center py-0.5">
+          <div className="w-full border-t border-slate-200" />
+          <span className="shrink-0 bg-white px-3 text-xs font-medium text-slate-400">
+            or register with email &amp; OTP
+          </span>
+          <div className="w-full border-t border-slate-200" />
+        </div>
 
-        <div className="space-y-2">
-          <PasswordInput
-            label="Password"
-            autoComplete="new-password"
-            placeholder="Create a strong password"
-            error={errors.password?.message}
-            {...register('password')}
+        <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-4">
+          <Input
+            label="Full name"
+            type="text"
+            autoComplete="name"
+            placeholder="Jane Doe"
+            error={errors.fullName?.message}
+            {...register('fullName')}
           />
-          <PasswordStrengthIndicator password={passwordValue} />
-        </div>
 
-        <PasswordInput
-          label="Confirm password"
-          autoComplete="new-password"
-          placeholder="Re-enter your password"
-          error={errors.confirmPassword?.message}
-          {...register('confirmPassword')}
-        />
+          <Input
+            label="Email address"
+            type="email"
+            autoComplete="email"
+            placeholder="jane@company.com"
+            error={errors.email?.message}
+            {...register('email')}
+          />
 
-        <div className="space-y-1">
-          <label className="flex items-start gap-2.5 text-sm text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              className="mt-1 h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-600"
-              {...register('acceptTerms')}
+          <div className="space-y-2">
+            <PasswordInput
+              label="Password"
+              autoComplete="new-password"
+              placeholder="Create a strong password"
+              error={errors.password?.message}
+              {...register('password')}
             />
-            <span>
-              I agree to the{' '}
-              <Link to={PUBLIC_ROUTES.TERMS} className="font-medium text-brand-700 underline">
-                Terms of Service
-              </Link>{' '}
-              and{' '}
-              <Link to={PUBLIC_ROUTES.PRIVACY} className="font-medium text-brand-700 underline">
-                Privacy Policy
-              </Link>
-              .
-            </span>
-          </label>
-          {errors.acceptTerms && (
-            <p className="text-xs font-medium text-rose-600">{errors.acceptTerms.message}</p>
-          )}
-        </div>
+            <PasswordStrengthIndicator password={passwordValue} />
+          </div>
 
-        <Button type="submit" size="lg" isLoading={isSubmitting} className="w-full">
-          Create Account
-        </Button>
-      </form>
+          <PasswordInput
+            label="Confirm password"
+            autoComplete="new-password"
+            placeholder="Re-enter your password"
+            error={errors.confirmPassword?.message}
+            {...register('confirmPassword')}
+          />
+
+          <div className="space-y-1">
+            <label className="flex cursor-pointer items-start gap-2.5 text-sm text-slate-700">
+              <input
+                type="checkbox"
+                className="mt-1 h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-600"
+                {...register('acceptTerms')}
+              />
+              <span>
+                I agree to the{' '}
+                <Link to={PUBLIC_ROUTES.TERMS} className="font-medium text-brand-700 underline">
+                  Terms of Service
+                </Link>{' '}
+                and{' '}
+                <Link to={PUBLIC_ROUTES.PRIVACY} className="font-medium text-brand-700 underline">
+                  Privacy Policy
+                </Link>
+                .
+              </span>
+            </label>
+            {errors.acceptTerms && (
+              <p className="text-xs font-medium text-rose-600">{errors.acceptTerms.message}</p>
+            )}
+          </div>
+
+          <Button
+            type="submit"
+            size="lg"
+            isLoading={isSubmitting}
+            disabled={isGoogleLoading}
+            className="w-full rounded-xl shadow-xs"
+          >
+            Create Account
+          </Button>
+        </form>
+
+        <div className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/85 px-3.5 py-2.5 text-xs text-slate-600">
+          <MailCheck className="h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
+          <span>
+            After email registration, we send a 6-digit verification OTP to confirm your inbox.
+          </span>
+        </div>
+      </div>
     </AuthLayout>
   );
 }

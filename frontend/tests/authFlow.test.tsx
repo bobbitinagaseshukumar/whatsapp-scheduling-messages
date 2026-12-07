@@ -14,6 +14,7 @@ vi.mock('../src/integrations/firebaseClient', async (importOriginal) => {
       isConfigured: vi.fn(() => false),
       registerWithEmailPassword: vi.fn(),
       signInWithEmailPassword: vi.fn(),
+      signInWithGoogle: vi.fn(),
       reauthenticateWithPassword: vi.fn(),
       refreshSessionAfterPasswordChange: vi.fn(),
       getCurrentIdToken: vi.fn(async () => null),
@@ -31,6 +32,7 @@ vi.mock('../src/services/authService', async (importOriginal) => {
       verifyEmail: vi.fn(),
       resendVerification: vi.fn(),
       login: vi.fn(),
+      googleAuth: vi.fn(),
       logout: vi.fn(),
       getMe: vi.fn(),
       getAccountStatus: vi.fn(),
@@ -332,5 +334,93 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
       expect(mockedAuthService.logout).toHaveBeenCalledWith('legacy-csrf-token');
       expect(mockedFirebaseClient.signOut).toHaveBeenCalled();
     });
+  });
+
+  it('displays progressive password requirements one step at a time until all rules pass', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/register');
+    render(<App />);
+
+    const passwordInput = screen.getByLabelText('Password');
+
+    expect(screen.getByText('At least 8 characters')).toBeInTheDocument();
+    expect(screen.queryByText('One uppercase letter (A-Z)')).not.toBeInTheDocument();
+
+    await user.type(passwordInput, 'aaaaaaaa');
+    expect(screen.queryByText('At least 8 characters')).not.toBeInTheDocument();
+    expect(screen.getByText('One uppercase letter (A-Z)')).toBeInTheDocument();
+    expect(screen.queryByText('One lowercase letter (a-z)')).not.toBeInTheDocument();
+
+    await user.clear(passwordInput);
+    await user.type(passwordInput, 'ABCDEFGH');
+    expect(screen.getByText('One lowercase letter (a-z)')).toBeInTheDocument();
+    expect(screen.queryByText('One number (0-9)')).not.toBeInTheDocument();
+
+    await user.type(passwordInput, 'a');
+    expect(screen.getByText('One number (0-9)')).toBeInTheDocument();
+
+    await user.type(passwordInput, '1');
+    expect(screen.getByText('One special character (!@#$...)')).toBeInTheDocument();
+
+    await user.type(passwordInput, '!');
+    expect(screen.getByText('All password requirements met')).toBeInTheDocument();
+  });
+
+  it('renders Welcome back greeting, OTP guidance links, and Firebase Google sign-in flows', async () => {
+    const user = userEvent.setup();
+    mockedFirebaseClient.isConfigured.mockReturnValue(true);
+    mockedFirebaseClient.signInWithGoogle.mockResolvedValue({
+      uid: 'google-uid-1',
+      email: 'google@example.com',
+      fullName: 'Google User',
+      idToken: 'fake-google-id-token-12345',
+    });
+    mockedAuthService.googleAuth.mockResolvedValueOnce({
+      authenticated: false,
+      pendingApproval: true,
+      accountStatus: 'PENDING_APPROVAL',
+      emailMasked: 'go***@example.com',
+      emailNotificationSent: true,
+      message: 'Your Google account has been registered and is waiting for administrator approval.',
+    });
+    mockedAuthService.getAccountStatus.mockResolvedValueOnce({
+      accountStatus: 'PENDING_APPROVAL',
+      emailVerified: true,
+      emailMasked: 'go***@example.com',
+      fullName: 'Google User',
+    });
+
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    expect(screen.getByText('Welcome back')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Verify email OTP/i })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Reset password via OTP/i })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Continue with Google' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Waiting for Administrator Approval' }),
+    ).toBeInTheDocument();
+
+    mockedAuthService.googleAuth.mockResolvedValueOnce({
+      authenticated: true,
+      user: {
+        id: 'u-google-approved',
+        email: 'google@example.com',
+        fullName: 'Google User',
+        role: 'USER',
+        accountStatus: 'APPROVED',
+        emailVerified: true,
+      },
+      csrfToken: 'google-csrf-token',
+    });
+
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Continue with Google' }));
+    expect(
+      await screen.findByRole('heading', { name: 'User Dashboard Overview' }),
+    ).toBeInTheDocument();
   });
 });

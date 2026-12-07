@@ -2,6 +2,7 @@ import { apiRequest } from '../api/client';
 import type {
   AccountStatusResponse,
   ForgotPasswordPayload,
+  GoogleAuthResponse,
   LoginPayload,
   LoginResponse,
   MeResponse,
@@ -47,6 +48,17 @@ export const authService = {
 
   async login(payload: LoginPayload): Promise<LoginResponse> {
     const response = await apiRequest<LoginResponse>('/auth/login', {
+      method: 'POST',
+      body: payload,
+    });
+    return response.data;
+  },
+
+  async googleAuth(payload: {
+    firebaseIdToken: string;
+    rememberMe?: boolean;
+  }): Promise<GoogleAuthResponse> {
+    const response = await apiRequest<GoogleAuthResponse>('/auth/google', {
       method: 'POST',
       body: payload,
     });

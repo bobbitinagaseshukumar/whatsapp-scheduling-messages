@@ -104,6 +104,24 @@ export interface LoginOutcome {
   migratedToFirebase?: boolean;
 }
 
+export type GoogleAuthOutcome =
+  | {
+      authenticated: true;
+      user: SafeUserProfile;
+      sessionToken: string;
+      csrfToken: string;
+      sessionExpiresAt: Date;
+    }
+  | {
+      authenticated: false;
+      pendingApproval: true;
+      accountStatus: AccountStatus;
+      emailMasked: string;
+      emailNotificationSent: boolean;
+      statusContextToken: string;
+      message: string;
+    };
+
 export interface AccountStatusOutcome {
   accountStatus: AccountStatus;
   emailVerified: boolean;
@@ -788,6 +806,25 @@ export class AuthService {
       migratedToFirebase = migratedToFirebase || jitResult.migrated;
     }
 
+    return this.finalizeLoginSession(user, {
+      rememberMe: input.rememberMe,
+      authMethod: input.firebaseIdToken ? 'firebase' : 'password',
+      migratedToFirebase,
+      auditActionOverride: options?.auditActionOverride,
+      meta,
+    });
+  }
+
+  private async finalizeLoginSession(
+    user: AuthUserRecord,
+    params: {
+      rememberMe?: boolean;
+      authMethod: 'firebase' | 'password' | 'google';
+      migratedToFirebase?: boolean;
+      auditActionOverride?: string;
+      meta: RequestMetaContext;
+    },
+  ): Promise<LoginOutcome> {
     if (!user.emailVerified || user.accountStatus === ACCOUNT_STATUSES.EMAIL_VERIFICATION_PENDING) {
       throw new AuthAccountStateError({
         code: 'EMAIL_NOT_VERIFIED',
@@ -830,7 +867,7 @@ export class AuthService {
     const sessionToken = generateOpaqueToken(32);
     const tokenHash = hashOpaqueToken(sessionToken);
     const csrfToken = hashCsrfToken(`${sessionId}:${tokenHash}`);
-    const absoluteTtlMs = input.rememberMe
+    const absoluteTtlMs = params.rememberMe
       ? env.SESSION_REMEMBER_TTL_DAYS * 24 * 3600_000
       : env.SESSION_TTL_HOURS * 3600_000;
     const idleTtlMs = env.SESSION_IDLE_TTL_MINUTES * 60_000;
@@ -845,23 +882,23 @@ export class AuthService {
       csrfTokenHash: hashCsrfToken(csrfToken),
       idleExpiresAt,
       expiresAt,
-      ipAddress: meta.ipAddress,
-      userAgent: meta.userAgent,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
       updateLastLogin: true,
     });
 
     await this.repository.recordAuditLog({
       actorUserId: user.id,
       targetUserId: user.id,
-      action: options?.auditActionOverride ?? 'USER_LOGIN_SUCCEEDED',
+      action: params.auditActionOverride ?? 'USER_LOGIN_SUCCEEDED',
       entityType: 'users',
       entityId: user.id,
       metadata: {
-        authMethod: input.firebaseIdToken ? 'firebase' : 'password',
+        authMethod: params.authMethod,
       },
-      requestId: meta.requestId,
-      ipAddress: meta.ipAddress,
-      userAgent: meta.userAgent,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
     });
 
     return {
@@ -869,7 +906,103 @@ export class AuthService {
       sessionToken,
       csrfToken,
       sessionExpiresAt: expiresAt,
-      ...(migratedToFirebase ? { migratedToFirebase: true } : {}),
+      ...(params.migratedToFirebase ? { migratedToFirebase: true } : {}),
+    };
+  }
+
+  /**
+   * Signs in an existing user via Firebase Google ID token, or creates a new
+   * `PENDING_APPROVAL` account when no local record exists yet.
+   */
+  async authenticateWithGoogle(
+    input: { firebaseIdToken: string; rememberMe?: boolean },
+    meta: RequestMetaContext = {},
+  ): Promise<GoogleAuthOutcome> {
+    if (!this.firebaseAuth.isConfigured()) {
+      throw new IntegrationNotConfiguredError('Firebase Authentication');
+    }
+
+    const decoded = await this.firebaseAuth.verifyIdToken(input.firebaseIdToken, true);
+    if (!decoded.emailVerified) {
+      throw new ForbiddenError('Your Google account email must be verified before signing in.');
+    }
+
+    const resolved = await this.resolveOrLinkUserFromDecodedToken(decoded, meta);
+    if (resolved.user) {
+      const outcome = await this.finalizeLoginSession(resolved.user, {
+        rememberMe: input.rememberMe,
+        authMethod: 'google',
+        meta,
+      });
+
+      return {
+        authenticated: true,
+        user: outcome.user,
+        sessionToken: outcome.sessionToken,
+        csrfToken: outcome.csrfToken,
+        sessionExpiresAt: outcome.sessionExpiresAt,
+      };
+    }
+
+    if (!this.repository.createGooglePendingApprovalUser) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'GOOGLE_REGISTRATION_UNSUPPORTED',
+        message: 'Google account registration is not enabled in the repository.',
+      });
+    }
+
+    const emailPrefix =
+      decoded.email
+        .split('@')[0]
+        ?.replace(/[._-]+/g, ' ')
+        .trim() ?? '';
+    const candidateName = (decoded.name ?? '').trim();
+    const resolvedFullName = (
+      candidateName.length >= 2
+        ? candidateName
+        : emailPrefix.length >= 2
+          ? emailPrefix
+          : 'Google User'
+    ).slice(0, 120);
+
+    const createdUser = await this.repository.createGooglePendingApprovalUser({
+      email: decoded.email,
+      firebaseUid: decoded.uid,
+      fullName: resolvedFullName,
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+    });
+
+    const template = buildEmailVerifiedPendingApprovalEmail({
+      fullName: createdUser.fullName,
+    });
+    const delivery = await this.emailSender.sendEmail({
+      toEmail: createdUser.email,
+      toName: createdUser.fullName,
+      subject: template.subject,
+      htmlContent: template.htmlContent,
+      textContent: template.textContent,
+      category: 'ACCOUNT_PENDING_APPROVAL',
+    });
+
+    await this.repository.recordEmailDelivery({
+      userId: createdUser.id,
+      recipientEmail: createdUser.email,
+      category: 'ACCOUNT_PENDING_APPROVAL',
+      providerMessageId: delivery.messageId,
+      status: delivery.status,
+      errorMessage: delivery.errorMessage,
+    });
+
+    return {
+      authenticated: false,
+      pendingApproval: true,
+      accountStatus: createdUser.accountStatus,
+      emailMasked: maskEmail(createdUser.email),
+      emailNotificationSent: delivery.status === 'SENT',
+      statusContextToken: signAuthContextToken(createdUser.id),
+      message: 'Your Google account has been registered and is waiting for administrator approval.',
     };
   }
 

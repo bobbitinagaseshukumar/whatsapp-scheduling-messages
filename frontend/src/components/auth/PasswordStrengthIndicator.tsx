@@ -1,4 +1,4 @@
-import { Check, Circle } from 'lucide-react';
+import { Check, Sparkles } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
 interface PasswordRule {
@@ -15,27 +15,60 @@ export function PasswordStrengthIndicator({ password }: { password: string }) {
     { label: 'One special character (!@#$...)', met: /[^A-Za-z0-9]/.test(password) },
   ];
 
+  const metCount = rules.filter((rule) => rule.met).length;
+  const nextIndex = rules.findIndex((rule) => !rule.met);
+  const activeRule = nextIndex === -1 ? null : rules[nextIndex]!;
+  const allMet = activeRule === null;
+
   return (
-    <ul
+    <div
       aria-label="Password strength requirements"
-      className="grid gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs sm:grid-cols-2"
+      aria-live="polite"
+      className={cn(
+        'rounded-xl border px-3.5 py-2.5 text-xs transition-all duration-200',
+        allMet
+          ? 'border-brand-200 bg-brand-50/80 text-brand-800'
+          : 'border-slate-200 bg-slate-50/90 text-slate-700',
+      )}
     >
-      {rules.map((rule) => (
-        <li
-          key={rule.label}
-          className={cn(
-            'flex items-center gap-1.5 transition-colors',
-            rule.met ? 'font-medium text-brand-700' : 'text-slate-500',
+      <div className="mb-2 flex items-center gap-1.5" aria-hidden="true">
+        {rules.map((rule, index) => (
+          <span
+            key={rule.label}
+            className={cn(
+              'h-1.5 flex-1 rounded-full transition-colors duration-200',
+              rule.met ? 'bg-brand-500' : index === nextIndex ? 'bg-amber-300' : 'bg-slate-200',
+            )}
+          />
+        ))}
+        <span className="ml-1 shrink-0 text-[11px] font-semibold tabular-nums text-slate-500">
+          {metCount}/{rules.length}
+        </span>
+      </div>
+
+      {allMet ? (
+        <div className="flex items-center gap-2 font-medium text-brand-700">
+          <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white">
+            <Check className="h-3 w-3" aria-hidden="true" />
+          </span>
+          <span>All password requirements met</span>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-navy-900 text-[11px] font-bold text-white">
+              {nextIndex + 1}
+            </span>
+            <span className="font-medium text-navy-900">{activeRule.label}</span>
+          </div>
+          {metCount > 0 && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-brand-100 px-2 py-0.5 text-[11px] font-medium text-brand-700">
+              <Sparkles className="h-3 w-3" aria-hidden="true" />
+              Next
+            </span>
           )}
-        >
-          {rule.met ? (
-            <Check className="h-3.5 w-3.5 shrink-0 text-brand-600" aria-hidden="true" />
-          ) : (
-            <Circle className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
-          )}
-          <span>{rule.label}</span>
-        </li>
-      ))}
-    </ul>
+        </div>
+      )}
+    </div>
   );
 }

@@ -126,6 +126,14 @@ export interface AuthRepository {
     userAgent?: string | null;
   }): Promise<{ user: AuthUserRecord; verificationId: string }>;
 
+  createGooglePendingApprovalUser?(params: {
+    email: string;
+    firebaseUid: string;
+    fullName: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AuthUserRecord>;
+
   getLatestEmailVerification(userId: string): Promise<EmailVerificationOtpRecord | null>;
   countRecentEmailVerifications(userId: string, since: Date): Promise<number>;
 
@@ -376,6 +384,101 @@ export class PgAuthRepository implements AuthRepository {
       ...params,
       passwordHash: null,
       authProvider: 'FIREBASE',
+    });
+  }
+
+  async createGooglePendingApprovalUser(params: {
+    email: string;
+    firebaseUid: string;
+    fullName: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AuthUserRecord> {
+    return withTransaction(async (client) => {
+      try {
+        const userResult = await client.query<{
+          id: string;
+          email: string;
+          password_hash: string | null;
+          firebase_uid: string | null;
+          auth_provider: AuthProviderType;
+          account_status: AccountStatus;
+          email_verified: boolean;
+          email_verified_at: Date | null;
+          last_login_at: Date | null;
+          deleted_at: Date | null;
+          created_at: Date;
+        }>(
+          `INSERT INTO users (
+             email, password_hash, firebase_uid, auth_provider, account_status, email_verified, email_verified_at
+           )
+           VALUES ($1, NULL, $2, 'FIREBASE', 'PENDING_APPROVAL', TRUE, NOW())
+           RETURNING id, email, password_hash, firebase_uid, auth_provider, account_status,
+                     email_verified, email_verified_at, last_login_at, deleted_at, created_at`,
+          [params.email, params.firebaseUid],
+        );
+        const userRow = userResult.rows[0];
+
+        await client.query(
+          `INSERT INTO user_profiles (user_id, full_name, terms_accepted_at)
+           VALUES ($1, $2, NOW())`,
+          [userRow.id, params.fullName],
+        );
+
+        await client.query(
+          `INSERT INTO user_roles (user_id, role)
+           VALUES ($1, 'USER')`,
+          [userRow.id],
+        );
+
+        await client.query(
+          `INSERT INTO approval_requests (user_id, status)
+           VALUES ($1, 'PENDING')
+           ON CONFLICT DO NOTHING`,
+          [userRow.id],
+        );
+
+        await insertAuditLogWithClient(client, {
+          actorUserId: userRow.id,
+          targetUserId: userRow.id,
+          action: 'USER_REGISTERED',
+          entityType: 'users',
+          entityId: userRow.id,
+          metadata: {
+            initialStatus: 'PENDING_APPROVAL',
+            authProvider: 'FIREBASE',
+            signInProvider: 'google',
+          },
+          ipAddress: params.ipAddress,
+          userAgent: params.userAgent,
+        });
+
+        return {
+          id: userRow.id,
+          email: userRow.email,
+          passwordHash: userRow.password_hash,
+          firebaseUid: userRow.firebase_uid,
+          authProvider: userRow.auth_provider,
+          fullName: params.fullName,
+          role: 'USER',
+          accountStatus: userRow.account_status,
+          emailVerified: userRow.email_verified,
+          emailVerifiedAt: userRow.email_verified_at,
+          lastLoginAt: userRow.last_login_at,
+          deletedAt: userRow.deleted_at,
+          createdAt: userRow.created_at,
+        };
+      } catch (error) {
+        if (
+          error &&
+          typeof error === 'object' &&
+          'code' in error &&
+          (error as { code?: string }).code === '23505'
+        ) {
+          throw new ConflictError('An account with this email address already exists.');
+        }
+        throw error;
+      }
     });
   }
 

@@ -61,6 +61,21 @@ export interface LoginResponse {
   migratedToFirebase?: boolean;
 }
 
+export type GoogleAuthResponse =
+  | {
+      authenticated: true;
+      user: AuthUser;
+      csrfToken: string;
+    }
+  | {
+      authenticated: false;
+      pendingApproval: true;
+      accountStatus: AccountStatus;
+      emailMasked: string;
+      emailNotificationSent: boolean;
+      message: string;
+    };
+
 export interface MeResponse {
   authenticated: true;
   user: AuthUser;
