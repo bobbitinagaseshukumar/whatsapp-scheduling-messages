@@ -275,7 +275,7 @@ export function getIntegrationReadiness(config: EnvConfig = env): PlatformReadin
       config.SESSION_SECRET && config.CSRF_SECRET && config.WHATSAPP_TOKEN_ENCRYPTION_KEY
         ? 'configured'
         : 'not_configured',
-    brevo: config.BREVO_API_KEY && config.BREVO_SENDER_EMAIL ? 'configured' : 'not_configured',
+    brevo: config.BREVO_API_KEY ? 'configured' : 'not_configured',
     metaWhatsapp:
       config.META_APP_ID &&
       config.META_APP_SECRET &&

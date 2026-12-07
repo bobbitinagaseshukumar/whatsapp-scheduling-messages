@@ -1,4 +1,4 @@
-import { env } from '../../config/env';
+import { env, type EnvConfig } from '../../config/env';
 import { logger } from '../../utils/logger';
 
 export type BrevoEmailCategory =
@@ -43,23 +43,130 @@ export interface BrevoConfigStatus {
 
 export function getBrevoConfigStatus(): BrevoConfigStatus {
   return {
-    configured: Boolean(env.BREVO_API_KEY && env.BREVO_SENDER_EMAIL),
+    configured: Boolean(env.BREVO_API_KEY),
     senderEmailConfigured: Boolean(env.BREVO_SENDER_EMAIL),
     senderName: env.BREVO_SENDER_NAME,
   };
 }
 
+interface BrevoSenderIdentity {
+  email: string;
+  name: string;
+}
+
+interface BrevoSendersApiResponse {
+  senders?: Array<{
+    name?: string;
+    email?: string;
+    active?: boolean;
+  }>;
+}
+
+const SENDER_CACHE_TTL_MS = 10 * 60_000;
+
 export class BrevoHttpEmailSender implements BrevoEmailSender {
   private readonly apiEndpoint = 'https://api.brevo.com/v3/smtp/email';
+  private readonly sendersEndpoint = 'https://api.brevo.com/v3/senders';
+  private cachedSender: (BrevoSenderIdentity & { expiresAt: number }) | null = null;
+
+  constructor(
+    private readonly config: Pick<
+      EnvConfig,
+      'BREVO_API_KEY' | 'BREVO_SENDER_EMAIL' | 'BREVO_SENDER_NAME'
+    > = env,
+  ) {}
+
+  private async resolveSender(): Promise<BrevoSenderIdentity | null> {
+    if (!this.config.BREVO_API_KEY) {
+      return null;
+    }
+
+    if (this.config.BREVO_SENDER_EMAIL) {
+      return {
+        email: this.config.BREVO_SENDER_EMAIL,
+        name: this.config.BREVO_SENDER_NAME,
+      };
+    }
+
+    if (this.cachedSender && Date.now() < this.cachedSender.expiresAt) {
+      return {
+        email: this.cachedSender.email,
+        name: this.cachedSender.name,
+      };
+    }
+
+    try {
+      const response = await fetch(this.sendersEndpoint, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'api-key': this.config.BREVO_API_KEY,
+        },
+        signal: AbortSignal.timeout(8_000),
+      });
+
+      if (!response.ok) {
+        logger.warn('Failed to auto-discover verified Brevo sender identity', {
+          statusCode: response.status,
+        });
+        return null;
+      }
+
+      const payload = (await response.json()) as BrevoSendersApiResponse;
+      const activeSenders = (payload.senders ?? []).filter(
+        (candidate): candidate is { email: string; name?: string; active: true } =>
+          Boolean(candidate.active) &&
+          typeof candidate.email === 'string' &&
+          candidate.email.trim().length > 0,
+      );
+
+      if (activeSenders.length === 0) {
+        logger.warn('No active verified senders found in Brevo account');
+        return null;
+      }
+
+      const preferred =
+        activeSenders.find((candidate) => /whatsapp/i.test(candidate.name ?? '')) ??
+        activeSenders[0]!;
+
+      const resolved: BrevoSenderIdentity = {
+        email: preferred.email.trim(),
+        name: this.config.BREVO_SENDER_NAME || preferred.name?.trim() || 'WhatsApp Scheduler',
+      };
+
+      this.cachedSender = {
+        ...resolved,
+        expiresAt: Date.now() + SENDER_CACHE_TTL_MS,
+      };
+      return resolved;
+    } catch (error) {
+      logger.warn('Brevo sender discovery request failed', {
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+      return null;
+    }
+  }
 
   async sendEmail(request: TransactionalEmailRequest): Promise<TransactionalEmailDeliveryResult> {
-    if (!env.BREVO_API_KEY || !env.BREVO_SENDER_EMAIL) {
-      logger.warn('Brevo transactional email skipped because integration is not configured', {
+    if (!this.config.BREVO_API_KEY) {
+      logger.warn('Brevo transactional email skipped because BREVO_API_KEY is not configured', {
         category: request.category,
       });
       return {
         status: 'NOT_CONFIGURED',
         errorMessage: 'Brevo email service is not configured.',
+      };
+    }
+
+    const sender = await this.resolveSender();
+    if (!sender) {
+      logger.warn('Brevo transactional email skipped because no verified sender is available', {
+        category: request.category,
+      });
+      return {
+        status: 'NOT_CONFIGURED',
+        errorMessage:
+          'Brevo sender email is not configured and no active verified sender was found on the Brevo account.',
       };
     }
 
@@ -69,12 +176,12 @@ export class BrevoHttpEmailSender implements BrevoEmailSender {
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
-          'api-key': env.BREVO_API_KEY,
+          'api-key': this.config.BREVO_API_KEY,
         },
         body: JSON.stringify({
           sender: {
-            name: env.BREVO_SENDER_NAME,
-            email: env.BREVO_SENDER_EMAIL,
+            name: sender.name,
+            email: sender.email,
           },
           to: [
             {
@@ -91,6 +198,9 @@ export class BrevoHttpEmailSender implements BrevoEmailSender {
       });
 
       if (!response.ok) {
+        if (!this.config.BREVO_SENDER_EMAIL) {
+          this.cachedSender = null;
+        }
         const errorText = await response.text().catch(() => '');
         logger.error('Brevo API rejected transactional email request', {
           category: request.category,

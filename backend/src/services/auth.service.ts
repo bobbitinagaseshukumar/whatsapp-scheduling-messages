@@ -551,7 +551,7 @@ export class AuthService {
       message:
         delivery.status === 'SENT'
           ? 'Account created. Please check your email for the 6-digit verification code.'
-          : 'Account created, but we could not deliver the verification email right now. Please use Resend Code to retry.',
+          : 'Account created, but we could not deliver the verification email right now. Please use Resend OTP to retry.',
       statusContextToken,
     };
   }
