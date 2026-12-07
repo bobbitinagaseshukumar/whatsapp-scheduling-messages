@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { firebaseClient } from '../integrations/firebaseClient';
 import { authService } from '../services/authService';
 import type { AuthUser } from '../types/auth';
@@ -8,19 +8,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [csrfToken, setCsrfToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refreshSession = useCallback(async (): Promise<AuthUser | null> => {
     try {
       const result = await authService.getMe();
+      if (!mountedRef.current) return null;
       setUser(result.user);
       setCsrfToken(result.csrfToken);
       return result.user;
     } catch {
-      setUser(null);
-      setCsrfToken(null);
+      if (mountedRef.current) {
+        setUser(null);
+        setCsrfToken(null);
+      }
       return null;
     } finally {
-      setIsLoading(false);
+      if (mountedRef.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -44,8 +57,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await authService.logout(csrfToken ?? undefined);
     } finally {
       await firebaseClient.signOut();
-      setUser(null);
-      setCsrfToken(null);
+      if (mountedRef.current) {
+        setUser(null);
+        setCsrfToken(null);
+      }
     }
   }, [csrfToken]);
 

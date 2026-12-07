@@ -25,6 +25,7 @@ import type { PaginatedResult } from '../src/repositories/base.repository';
 import {
   formatUserSafeActivitySummary,
   USER_VISIBLE_ACTIVITY_ACTIONS,
+  type EmailChangeOtpRecord,
   type NotificationPreferencesRecord,
   type PasswordChangeConsumeResult,
   type PasswordChangeOtpRecord,
@@ -37,6 +38,7 @@ import {
   type UserPasswordCredentialsRecord,
   type UserProfileRecord,
   type UserSessionRecord,
+  type VerifyEmailChangeOtpInput,
   type VerifyPasswordChangeOtpInput,
 } from '../src/repositories/userDashboard.repository';
 import type {
@@ -47,6 +49,7 @@ import type {
 import { AuthService } from '../src/services/auth.service';
 import { UserDashboardService } from '../src/services/userDashboard.service';
 import { ACCOUNT_STATUSES, type AccountStatus } from '../src/types/accountStatus';
+import type { UserRole } from '../src/types/roles';
 import { ConflictError, UnauthorizedError } from '../src/utils/appError';
 import { hashPassword, verifyPassword } from '../src/utils/crypto';
 
@@ -69,6 +72,7 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
   public emailOtps: EmailVerificationOtpRecord[] = [];
   public resetOtps: PasswordResetOtpRecord[] = [];
   public passwordChangeOtps: PasswordChangeOtpRecord[] = [];
+  public emailChangeOtps: EmailChangeOtpRecord[] = [];
 
   async findActiveUserByEmail(email: string): Promise<AuthUserRecord | null> {
     return (
@@ -417,6 +421,156 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
     return { status: 'VERIFIED', revokedOtherSessionsCount };
   }
 
+  async isEmailTakenByAnotherUser(email: string, excludeUserId: string): Promise<boolean> {
+    return this.users.some(
+      (u) =>
+        !u.deletedAt && u.id !== excludeUserId && u.email.toLowerCase() === email.toLowerCase(),
+    );
+  }
+
+  async getLatestEmailChangeOtp(userId: string): Promise<EmailChangeOtpRecord | null> {
+    const list = this.emailChangeOtps.filter((o) => o.userId === userId);
+    return list[list.length - 1] ?? null;
+  }
+
+  async countRecentEmailChangeOtps(userId: string, since: Date): Promise<number> {
+    return this.emailChangeOtps.filter(
+      (o) => o.userId === userId && o.createdAt >= since && !o.invalidatedAt,
+    ).length;
+  }
+
+  async issueEmailChangeOtp(params: {
+    userId: string;
+    newEmail: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string> {
+    for (const existing of this.emailChangeOtps) {
+      if (existing.userId === params.userId && !existing.consumedAt && !existing.invalidatedAt) {
+        existing.invalidatedAt = new Date();
+      }
+    }
+    const id = crypto.randomUUID();
+    this.emailChangeOtps.push({
+      id,
+      userId: params.userId,
+      newEmail: params.newEmail.toLowerCase(),
+      otpHash: params.otpHash,
+      attempts: 0,
+      maxAttempts: params.maxAttempts,
+      expiresAt: params.expiresAt,
+      consumedAt: null,
+      invalidatedAt: null,
+      createdAt: new Date(),
+    });
+    await this.recordAuditLog({
+      actorUserId: params.userId,
+      targetUserId: params.userId,
+      action: 'USER_EMAIL_CHANGE_OTP_REQUESTED',
+      entityType: 'EMAIL_CHANGE_OTP',
+      entityId: id,
+      metadata: { newEmail: params.newEmail.toLowerCase() },
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+      requestId: params.requestId,
+    });
+    return id;
+  }
+
+  async invalidateEmailChangeOtpById(otpId: string): Promise<void> {
+    const otp = this.emailChangeOtps.find((o) => o.id === otpId);
+    if (otp && !otp.consumedAt && !otp.invalidatedAt) {
+      otp.invalidatedAt = new Date();
+    }
+  }
+
+  async verifyEmailChangeOtpAndUpdateEmail(
+    input: VerifyEmailChangeOtpInput,
+  ): Promise<PasswordChangeConsumeResult> {
+    const active = this.emailChangeOtps.filter(
+      (o) => o.userId === input.userId && !o.consumedAt && !o.invalidatedAt,
+    );
+    const otp = active[active.length - 1];
+    if (!otp || otp.newEmail.toLowerCase() !== input.newEmail.toLowerCase()) {
+      return { status: 'NOT_FOUND' };
+    }
+    if (otp.attempts >= otp.maxAttempts) return { status: 'TOO_MANY_ATTEMPTS' };
+    if (otp.expiresAt.getTime() <= Date.now()) return { status: 'EXPIRED' };
+
+    if (!input.verifyHash(otp.otpHash)) {
+      otp.attempts += 1;
+      if (otp.attempts >= otp.maxAttempts) {
+        otp.invalidatedAt = new Date();
+        return { status: 'TOO_MANY_ATTEMPTS' };
+      }
+      return { status: 'INVALID_CODE' };
+    }
+
+    if (await this.isEmailTakenByAnotherUser(input.newEmail, input.userId)) {
+      throw new ConflictError('An account with this email address already exists.');
+    }
+
+    const user = this.users.find((u) => u.id === input.userId && !u.deletedAt);
+    if (!user) return { status: 'NOT_FOUND' };
+
+    const previousEmail = user.email;
+    const syncUpdate = input.onVerifiedBeforeCommit
+      ? await input.onVerifiedBeforeCommit({
+          userId: user.id,
+          email: user.email,
+          fullName: user.fullName,
+          passwordHash: user.passwordHash,
+          firebaseUid: user.firebaseUid ?? null,
+          accountStatus: user.accountStatus,
+        })
+      : undefined;
+
+    otp.consumedAt = new Date();
+    user.email = input.newEmail.toLowerCase();
+    user.emailVerified = true;
+    user.emailVerifiedAt = new Date();
+    if (syncUpdate?.firebaseUid) {
+      user.firebaseUid = syncUpdate.firebaseUid;
+      user.authProvider = syncUpdate.authProvider ?? 'HYBRID';
+    }
+    user.updatedAt = new Date();
+
+    let revokedOtherSessionsCount = 0;
+    for (const s of this.sessions) {
+      if (
+        s.userId === input.userId &&
+        (input.currentSessionId === null || s.id !== input.currentSessionId) &&
+        !s.revokedAt
+      ) {
+        s.revokedAt = new Date();
+        revokedOtherSessionsCount++;
+      }
+    }
+
+    await this.recordAuditLog({
+      actorUserId: input.userId,
+      targetUserId: input.userId,
+      action: 'USER_EMAIL_CHANGED',
+      entityType: 'USER',
+      entityId: input.userId,
+      metadata: {
+        previousEmail,
+        newEmail: input.newEmail.toLowerCase(),
+        revokedOtherSessionsCount,
+        otpVerified: true,
+      },
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      requestId: input.requestId,
+    });
+
+    return { status: 'VERIFIED', revokedOtherSessionsCount };
+  }
+
   async changePasswordAndRevokeOtherSessions(
     input: UpdatePasswordAndSessionsInput,
   ): Promise<{ revokedOtherSessionsCount: number }> {
@@ -633,6 +787,8 @@ async function seedUser(
     password: string;
     status: AccountStatus;
     emailVerified?: boolean;
+    role?: UserRole;
+    firebaseUid?: string;
   },
 ) {
   const now = new Date();
@@ -643,10 +799,12 @@ async function seedUser(
     fullName: options.fullName,
     displayName: null,
     timezone: 'UTC',
-    role: 'USER' as const,
+    role: options.role ?? ('USER' as UserRole),
     accountStatus: options.status,
     emailVerified: options.emailVerified ?? true,
     emailVerifiedAt: (options.emailVerified ?? true) ? now : null,
+    firebaseUid: options.firebaseUid ?? null,
+    authProvider: (options.firebaseUid ? 'HYBRID' : 'LOCAL') as AuthProviderType,
     lastLoginAt: now,
     deletedAt: null,
     createdAt: now,
@@ -1108,5 +1266,134 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
     );
     expect(items.some((item) => item.action === 'ADMIN_LOGIN_FAILED')).toBe(false);
     expect(items.some((item) => item.action === 'USER_PASSWORD_CHANGED')).toBe(false);
+  });
+
+  it('enforces two-step Brevo OTP verification before changing email for approved users and SUPER_ADMINs with Firebase sync and rollback safety', async () => {
+    const store = new InMemoryUserDashboardStore();
+    const brevo = new SpyBrevoSender();
+    let updateEmailAttempts = 0;
+    const mockFirebaseAuth = {
+      isConfigured: () => true,
+      hasPasswordVerificationSupport: () => true,
+      verifyIdToken: async () => ({
+        uid: 'fb-admin-1',
+        email: 'admin-old@example.com',
+        emailVerified: true,
+      }),
+      getUserByUid: async () => null,
+      getUserByEmail: async (email: string) =>
+        email === 'admin-old@example.com'
+          ? { uid: 'fb-admin-1', email, emailVerified: true, disabled: false }
+          : null,
+      createUser: async () => ({
+        uid: 'fb-new',
+        email: 'unused@example.com',
+        emailVerified: true,
+        disabled: false,
+      }),
+      updateUser: async (uid: string, updates: { email?: string; emailVerified?: boolean }) => {
+        updateEmailAttempts += 1;
+        if (updateEmailAttempts === 1) {
+          throw new Error('Transient Firebase email sync outage');
+        }
+        return {
+          uid,
+          email: updates.email ?? 'admin-old@example.com',
+          emailVerified: true,
+          disabled: false,
+        };
+      },
+      deleteUser: async () => undefined,
+      revokeRefreshTokens: async () => undefined,
+      verifyPasswordWithRestApi: async (_email: string, password: string) =>
+        password === 'AdminPass!123',
+    } satisfies FirebaseAuthProvider;
+
+    const authService = new AuthService({
+      repository: store,
+      emailSender: brevo,
+      firebaseAuth: mockFirebaseAuth,
+    });
+    const userDashboardService = new UserDashboardService(store, brevo, mockFirebaseAuth);
+    const app = createApp({ authService, userDashboardService });
+
+    const admin = await seedUser(store, {
+      email: 'admin-old@example.com',
+      fullName: 'Super Admin',
+      password: 'AdminPass!123',
+      status: ACCOUNT_STATUSES.APPROVED,
+      role: 'SUPER_ADMIN',
+      firebaseUid: 'fb-admin-1',
+    });
+    await seedUser(store, {
+      email: 'taken@example.com',
+      fullName: 'Taken User',
+      password: 'StrongPass!123',
+      status: ACCOUNT_STATUSES.APPROVED,
+    });
+
+    const sessionOne = await loginAs(app, 'admin-old@example.com', 'AdminPass!123', 'Session-1');
+    const sessionTwo = await loginAs(app, 'admin-old@example.com', 'AdminPass!123', 'Session-2');
+
+    // Same email and taken email are rejected cleanly
+    const sameEmail = await sessionTwo.agent
+      .post('/api/v1/account/change-email/request-otp')
+      .set('X-CSRF-Token', sessionTwo.csrfToken)
+      .send({ currentPassword: 'AdminPass!123', newEmail: 'admin-old@example.com' });
+    expect(sameEmail.status).toBe(400);
+
+    const takenEmail = await sessionTwo.agent
+      .post('/api/v1/account/change-email/request-otp')
+      .set('X-CSRF-Token', sessionTwo.csrfToken)
+      .send({ currentPassword: 'AdminPass!123', newEmail: 'taken@example.com' });
+    expect(takenEmail.status).toBe(409);
+
+    // Valid OTP request sends Brevo code to newEmail
+    const requestOtp = await sessionTwo.agent
+      .post('/api/v1/account/change-email/request-otp')
+      .set('X-CSRF-Token', sessionTwo.csrfToken)
+      .send({ currentPassword: 'AdminPass!123', newEmail: 'admin-new@example.com' });
+    expect(requestOtp.status).toBe(200);
+    expect(requestOtp.body.data.emailSent).toBe(true);
+
+    const otpEmail = brevo.sentEmails.find(
+      (item) => item.category === 'EMAIL_CHANGE_OTP' && item.toEmail === 'admin-new@example.com',
+    );
+    expect(otpEmail).toBeTruthy();
+    const sentOtp = otpEmail!.textContent.match(/\b\d{6}\b/)![0];
+
+    // Transient Firebase failure leaves OTP unconsumed
+    const transientFail = await sessionTwo.agent
+      .post('/api/v1/account/change-email')
+      .set('X-CSRF-Token', sessionTwo.csrfToken)
+      .send({
+        currentPassword: 'AdminPass!123',
+        newEmail: 'admin-new@example.com',
+        otp: sentOtp,
+      });
+    expect(transientFail.status).toBe(500);
+    expect(store.emailChangeOtps[0]!.consumedAt).toBeNull();
+
+    // Retry succeeds, revokes other session, updates DB email, notifies old email
+    const success = await sessionTwo.agent
+      .post('/api/v1/account/change-email')
+      .set('X-CSRF-Token', sessionTwo.csrfToken)
+      .send({
+        currentPassword: 'AdminPass!123',
+        newEmail: 'admin-new@example.com',
+        otp: sentOtp,
+      });
+    expect(success.status).toBe(200);
+    expect(success.body.data.email).toBe('admin-new@example.com');
+    expect(success.body.data.revokedOtherSessionsCount).toBe(1);
+    expect(success.body.data.notificationSent).toBe(true);
+    expect(store.users.find((u) => u.id === admin.id)!.email).toBe('admin-new@example.com');
+    expect(
+      brevo.sentEmails.some(
+        (m) => m.category === 'EMAIL_CHANGED_NOTICE' && m.toEmail === 'admin-old@example.com',
+      ),
+    ).toBe(true);
+    expect((await sessionOne.agent.get('/api/v1/account/profile')).status).toBe(401);
+    expect((await sessionTwo.agent.get('/api/v1/account/profile')).status).toBe(200);
   });
 });

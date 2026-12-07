@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { queryDb, queryDbAsUser, withTransaction } from '../database/pgPool';
 import type { AccountStatus } from '../types/accountStatus';
 import type { UserRole } from '../types/roles';
+import { ConflictError } from '../utils/appError';
 import type { AuditLogInput, EmailDeliveryLogInput } from './auth.repository';
 import type { PaginatedResult } from './base.repository';
 
@@ -14,6 +15,8 @@ export const USER_VISIBLE_ACTIVITY_ACTIONS = [
   'USER_PROFILE_UPDATED',
   'USER_PASSWORD_CHANGE_OTP_REQUESTED',
   'USER_PASSWORD_CHANGED',
+  'USER_EMAIL_CHANGE_OTP_REQUESTED',
+  'USER_EMAIL_CHANGED',
   'USER_SESSION_REVOKED',
   'USER_NOTIFICATION_PREFERENCES_UPDATED',
   'WHATSAPP_CONNECTION_INITIATED',
@@ -42,6 +45,8 @@ const ACTIVITY_CATEGORY_BY_ACTION: Record<string, UserActivityCategory> = {
   USER_PASSWORD_RESET_COMPLETED: 'SECURITY',
   USER_PASSWORD_CHANGE_OTP_REQUESTED: 'SECURITY',
   USER_PASSWORD_CHANGED: 'SECURITY',
+  USER_EMAIL_CHANGE_OTP_REQUESTED: 'SECURITY',
+  USER_EMAIL_CHANGED: 'SECURITY',
   USER_SESSION_REVOKED: 'SECURITY',
   USER_REGISTERED: 'ACCOUNT',
   USER_EMAIL_VERIFIED: 'ACCOUNT',
@@ -102,6 +107,13 @@ export function formatUserSafeActivitySummary(
       return { category, summary: 'Requested an email verification OTP to change password' };
     case 'USER_PASSWORD_CHANGED':
       return { category, summary: 'Changed account password and revoked other active sessions' };
+    case 'USER_EMAIL_CHANGE_OTP_REQUESTED':
+      return { category, summary: 'Requested an email verification OTP to change email address' };
+    case 'USER_EMAIL_CHANGED':
+      return {
+        category,
+        summary: 'Changed account email address and revoked other active sessions',
+      };
     case 'USER_SESSION_REVOKED':
       return { category, summary: 'Revoked another active login session' };
     case 'USER_NOTIFICATION_PREFERENCES_UPDATED':
@@ -217,6 +229,33 @@ export interface PasswordChangeConsumeResult {
   revokedOtherSessionsCount?: number;
 }
 
+export interface EmailChangeOtpRecord {
+  id: string;
+  userId: string;
+  newEmail: string;
+  otpHash: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: Date;
+  consumedAt: Date | null;
+  invalidatedAt: Date | null;
+  createdAt: Date;
+}
+
+export interface VerifyEmailChangeOtpInput {
+  userId: string;
+  currentSessionId: string | null;
+  newEmail: string;
+  verifyHash: (expectedHash: string) => boolean;
+  onVerifiedBeforeCommit?: (credentials: UserPasswordCredentialsRecord) => Promise<{
+    firebaseUid?: string | null;
+    authProvider?: 'LOCAL' | 'FIREBASE' | 'HYBRID';
+  } | void>;
+  ipAddress: string | null;
+  userAgent: string | null;
+  requestId: string | null;
+}
+
 export interface UserSessionRecord {
   id: string;
   userId: string;
@@ -301,6 +340,23 @@ export interface UserDashboardRepository {
   invalidatePasswordChangeOtpById(otpId: string): Promise<void>;
   verifyPasswordChangeOtpAndUpdatePassword(
     input: VerifyPasswordChangeOtpInput,
+  ): Promise<PasswordChangeConsumeResult>;
+  isEmailTakenByAnotherUser(email: string, excludeUserId: string): Promise<boolean>;
+  getLatestEmailChangeOtp(userId: string): Promise<EmailChangeOtpRecord | null>;
+  countRecentEmailChangeOtps(userId: string, since: Date): Promise<number>;
+  issueEmailChangeOtp(params: {
+    userId: string;
+    newEmail: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string>;
+  invalidateEmailChangeOtpById(otpId: string): Promise<void>;
+  verifyEmailChangeOtpAndUpdateEmail(
+    input: VerifyEmailChangeOtpInput,
   ): Promise<PasswordChangeConsumeResult>;
   changePasswordAndRevokeOtherSessions(
     input: UpdatePasswordAndSessionsInput,
@@ -478,7 +534,12 @@ const PROFILE_SELECT_SQL = `
     SELECT role
     FROM user_roles
     WHERE user_id = u.id
-    ORDER BY granted_at DESC
+    ORDER BY CASE role
+      WHEN 'SUPER_ADMIN' THEN 1
+      WHEN 'ADMIN' THEN 2
+      WHEN 'SUPPORT' THEN 3
+      ELSE 4
+    END
     LIMIT 1
   ) r ON TRUE
   WHERE u.id = $1
@@ -766,6 +827,249 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         entityType: 'USER',
         entityId: input.userId,
         metadata: {
+          revokedOtherSessionsCount,
+          otpVerified: true,
+          firebaseSynced: Boolean(syncUpdate?.firebaseUid ?? currentCreds.firebaseUid),
+        },
+        ipAddress: input.ipAddress,
+        userAgent: input.userAgent,
+        requestId: input.requestId,
+      });
+
+      return { status: 'VERIFIED', revokedOtherSessionsCount };
+    });
+  }
+
+  async isEmailTakenByAnotherUser(email: string, excludeUserId: string): Promise<boolean> {
+    const res = await queryDb<{ id: string }>(
+      `SELECT id
+       FROM users
+       WHERE email = $1 AND id <> $2 AND deleted_at IS NULL
+       LIMIT 1`,
+      [email, excludeUserId],
+    );
+    return res.rows.length > 0;
+  }
+
+  async getLatestEmailChangeOtp(userId: string): Promise<EmailChangeOtpRecord | null> {
+    const result = await queryDb<{
+      id: string;
+      user_id: string;
+      new_email: string;
+      otp_hash: string;
+      attempts: number;
+      max_attempts: number;
+      expires_at: Date;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date;
+    }>(
+      `SELECT id, user_id, new_email::text AS new_email, otp_hash, attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
+       FROM email_change_otps
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [userId],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.user_id,
+      newEmail: row.new_email,
+      otpHash: row.otp_hash,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      expiresAt: row.expires_at,
+      consumedAt: row.consumed_at,
+      invalidatedAt: row.invalidated_at,
+      createdAt: row.created_at,
+    };
+  }
+
+  async countRecentEmailChangeOtps(userId: string, since: Date): Promise<number> {
+    const result = await queryDb<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM email_change_otps
+       WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL`,
+      [userId, since],
+    );
+    return Number(result.rows[0]?.count ?? '0');
+  }
+
+  async issueEmailChangeOtp(params: {
+    userId: string;
+    newEmail: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string> {
+    return withTransaction(async (client) => {
+      await client.query(
+        `UPDATE email_change_otps
+         SET invalidated_at = NOW()
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+        [params.userId],
+      );
+
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO email_change_otps (user_id, new_email, otp_hash, max_attempts, expires_at)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id`,
+        [params.userId, params.newEmail, params.otpHash, params.maxAttempts, params.expiresAt],
+      );
+
+      await insertAuditRow(client, {
+        actorUserId: params.userId,
+        targetUserId: params.userId,
+        action: 'USER_EMAIL_CHANGE_OTP_REQUESTED',
+        entityType: 'EMAIL_CHANGE_OTP',
+        entityId: inserted.rows[0].id,
+        metadata: { newEmail: params.newEmail },
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+        requestId: params.requestId,
+      });
+
+      return inserted.rows[0].id;
+    });
+  }
+
+  async invalidateEmailChangeOtpById(otpId: string): Promise<void> {
+    await queryDb(
+      `UPDATE email_change_otps
+       SET invalidated_at = NOW()
+       WHERE id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+      [otpId],
+    );
+  }
+
+  async verifyEmailChangeOtpAndUpdateEmail(
+    input: VerifyEmailChangeOtpInput,
+  ): Promise<PasswordChangeConsumeResult> {
+    return withTransaction(async (client) => {
+      const otpQuery = await client.query<{
+        id: string;
+        new_email: string;
+        otp_hash: string;
+        attempts: number;
+        max_attempts: number;
+        expires_at: Date;
+      }>(
+        `SELECT id, new_email::text AS new_email, otp_hash, attempts, max_attempts, expires_at
+         FROM email_change_otps
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [input.userId],
+      );
+
+      const otpRow = otpQuery.rows[0];
+      if (!otpRow || otpRow.new_email.toLowerCase() !== input.newEmail.toLowerCase()) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      if (otpRow.attempts >= otpRow.max_attempts) {
+        return { status: 'TOO_MANY_ATTEMPTS' };
+      }
+
+      if (otpRow.expires_at.getTime() <= Date.now()) {
+        return { status: 'EXPIRED' };
+      }
+
+      if (!input.verifyHash(otpRow.otp_hash)) {
+        const nextAttempts = otpRow.attempts + 1;
+        await client.query(
+          `UPDATE email_change_otps
+           SET attempts = $2,
+               invalidated_at = CASE WHEN $2 >= max_attempts THEN NOW() ELSE invalidated_at END
+           WHERE id = $1`,
+          [otpRow.id, nextAttempts],
+        );
+        return {
+          status: nextAttempts >= otpRow.max_attempts ? 'TOO_MANY_ATTEMPTS' : 'INVALID_CODE',
+        };
+      }
+
+      const duplicateCheck = await client.query<{ id: string }>(
+        `SELECT id FROM users WHERE email = $1 AND id <> $2 AND deleted_at IS NULL LIMIT 1`,
+        [input.newEmail, input.userId],
+      );
+      if (duplicateCheck.rows.length > 0) {
+        throw new ConflictError('An account with this email address already exists.');
+      }
+
+      const credRes = await client.query<PasswordCredentialsRow>(
+        `SELECT u.id AS user_id, u.email::text AS email, p.full_name, u.password_hash, u.firebase_uid, u.account_status
+         FROM users u
+         JOIN user_profiles p ON p.user_id = u.id
+         WHERE u.id = $1 AND u.deleted_at IS NULL
+         LIMIT 1`,
+        [input.userId],
+      );
+      const currentCreds = credRes.rows[0]
+        ? {
+            userId: credRes.rows[0].user_id,
+            email: credRes.rows[0].email,
+            fullName: credRes.rows[0].full_name,
+            passwordHash: credRes.rows[0].password_hash,
+            firebaseUid: credRes.rows[0].firebase_uid,
+            accountStatus: credRes.rows[0].account_status,
+          }
+        : null;
+
+      if (!currentCreds) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      const syncUpdate = input.onVerifiedBeforeCommit
+        ? await input.onVerifiedBeforeCommit(currentCreds)
+        : undefined;
+
+      await client.query(`UPDATE email_change_otps SET consumed_at = NOW() WHERE id = $1`, [
+        otpRow.id,
+      ]);
+
+      await client.query(
+        `UPDATE users
+         SET email = $2,
+             email_verified = TRUE,
+             email_verified_at = NOW(),
+             firebase_uid = COALESCE($3, firebase_uid),
+             auth_provider = COALESCE($4, auth_provider)
+         WHERE id = $1 AND deleted_at IS NULL`,
+        [
+          input.userId,
+          input.newEmail,
+          syncUpdate?.firebaseUid ?? null,
+          syncUpdate?.authProvider ?? null,
+        ],
+      );
+
+      const revokeResult = await client.query(
+        `UPDATE user_sessions
+         SET revoked_at = NOW()
+         WHERE user_id = $1
+           AND ($2::uuid IS NULL OR id <> $2::uuid)
+           AND revoked_at IS NULL`,
+        [input.userId, input.currentSessionId],
+      );
+
+      const revokedOtherSessionsCount = revokeResult.rowCount ?? 0;
+
+      await insertAuditRow(client, {
+        actorUserId: input.userId,
+        targetUserId: input.userId,
+        action: 'USER_EMAIL_CHANGED',
+        entityType: 'USER',
+        entityId: input.userId,
+        metadata: {
+          previousEmail: currentCreds.email,
+          newEmail: input.newEmail,
           revokedOtherSessionsCount,
           otpVerified: true,
           firebaseSynced: Boolean(syncUpdate?.firebaseUid ?? currentCreds.firebaseUid),

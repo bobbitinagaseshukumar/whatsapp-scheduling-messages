@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { getPgPool, withTransaction } from '../database/pgPool';
+import { defaultFirebaseAuthProvider } from '../integrations/firebase/firebaseAdminClient';
+import { syncFirebaseUserPassword } from '../integrations/firebase/firebaseUserSync';
 import { hashPassword } from '../utils/crypto';
 import { logger } from '../utils/logger';
 import { normalizedEmailSchema, strongPasswordSchema } from '../validators/auth.validator';
@@ -37,8 +39,16 @@ export async function runAdminBootstrap(rawEnv: NodeJS.ProcessEnv = process.env)
        LIMIT 1`,
     );
 
-    const existingTargetUser = await client.query<{ id: string }>(
-      `SELECT id FROM users WHERE email = $1 AND deleted_at IS NULL LIMIT 1`,
+    const existingTargetUser = await client.query<{
+      id: string;
+      firebase_uid: string | null;
+      full_name: string | null;
+    }>(
+      `SELECT u.id, u.firebase_uid, p.full_name
+       FROM users u
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+       WHERE u.email = $1 AND u.deleted_at IS NULL
+       LIMIT 1`,
       [parsed.ADMIN_BOOTSTRAP_EMAIL],
     );
 
@@ -49,15 +59,37 @@ export async function runAdminBootstrap(rawEnv: NodeJS.ProcessEnv = process.env)
     }
 
     if (existingTargetUser.rows[0]) {
-      const userId = existingTargetUser.rows[0].id;
+      const targetUser = existingTargetUser.rows[0];
+      const userId = targetUser.id;
+      const syncResult = await syncFirebaseUserPassword({
+        firebaseAuth: defaultFirebaseAuthProvider,
+        userId,
+        email: parsed.ADMIN_BOOTSTRAP_EMAIL,
+        fullName: targetUser.full_name ?? parsed.ADMIN_BOOTSTRAP_FULL_NAME,
+        emailVerified: true,
+        firebaseUid: targetUser.firebase_uid,
+        newPassword: parsed.ADMIN_BOOTSTRAP_PASSWORD,
+        revokeTokens: true,
+      });
+
       await client.query(
         `UPDATE users
          SET password_hash = $2,
              email_verified = TRUE,
              email_verified_at = COALESCE(email_verified_at, NOW()),
-             account_status = 'APPROVED'
+             account_status = 'APPROVED',
+             firebase_uid = COALESCE($3, firebase_uid),
+             auth_provider = COALESCE($4, auth_provider)
          WHERE id = $1`,
-        [userId, passwordHash],
+        [userId, passwordHash, syncResult?.firebaseUid ?? null, syncResult?.authProvider ?? null],
+      );
+      await client.query(
+        `UPDATE approval_requests
+         SET status = 'APPROVED',
+             reviewed_at = COALESCE(reviewed_at, NOW()),
+             decision_reason = COALESCE(decision_reason, 'Promoted via CLI admin bootstrap')
+         WHERE user_id = $1 AND status = 'PENDING'`,
+        [userId],
       );
       await client.query(
         `INSERT INTO user_roles (user_id, role)

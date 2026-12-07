@@ -279,6 +279,12 @@ export function AdminShellLayout() {
               triggerLabel={user?.fullName || 'Administrator'}
               items={[
                 {
+                  id: 'security-settings',
+                  label: 'Email & Password Security',
+                  icon: <Settings className="h-4 w-4" />,
+                  onSelect: () => navigate(ADMIN_ROUTES.SETTINGS),
+                },
+                {
                   id: 'role-info',
                   label: `Role: ${user?.role ?? 'ADMIN'}`,
                   onSelect: () => navigate(ADMIN_ROUTES.SETTINGS),

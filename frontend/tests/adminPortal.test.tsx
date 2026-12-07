@@ -5,6 +5,7 @@ import { ApiClientError } from '../src/api/client';
 import App from '../src/App';
 import { adminService } from '../src/services/adminService';
 import { authService } from '../src/services/authService';
+import { userDashboardService } from '../src/services/userDashboardService';
 
 vi.mock('../src/services/authService', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/authService')>();
@@ -40,8 +41,40 @@ vi.mock('../src/services/adminService', () => ({
   },
 }));
 
+vi.mock('../src/services/userDashboardService', () => ({
+  userDashboardService: {
+    getOverview: vi.fn(),
+    getActivity: vi.fn(),
+    getProfile: vi.fn(),
+    updateProfile: vi.fn(),
+    requestChangePasswordOtp: vi.fn(),
+    changePassword: vi.fn(),
+    requestChangeEmailOtp: vi.fn(),
+    changeEmail: vi.fn(),
+    listSessions: vi.fn(),
+    revokeSession: vi.fn(),
+    getNotificationPreferences: vi.fn(),
+    updateNotificationPreferences: vi.fn(),
+  },
+}));
+
+vi.mock('../src/hooks/useApiHealth', () => ({
+  useApiHealth: () => ({
+    data: {
+      status: 'ok',
+      integrations: {
+        database: 'configured',
+        brevo: 'configured',
+        firebase: 'configured',
+      },
+    },
+    isLoading: false,
+  }),
+}));
+
 const mockedAuthService = vi.mocked(authService);
 const mockedAdminService = vi.mocked(adminService);
+const mockedDashboardService = vi.mocked(userDashboardService);
 
 function mockAuthenticatedAdmin() {
   mockedAuthService.getMe.mockResolvedValue({
@@ -349,6 +382,109 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
     await waitFor(() => {
       expect(mockedAdminService.listAuditLogs).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'USER_SUSPENDED' }),
+      );
+    });
+  });
+
+  it('supports OTP-verified email change and password change inside /admin/settings', async () => {
+    const user = userEvent.setup();
+    mockAuthenticatedAdmin();
+    mockedDashboardService.listSessions.mockResolvedValue({
+      sessions: [
+        {
+          id: 'admin-sess-1',
+          ipAddress: '198.51.100.2',
+          userAgent: 'Admin Chrome',
+          isCurrent: true,
+          lastSeenAt: '2026-12-06T12:00:00.000Z',
+          expiresAt: '2026-12-07T12:00:00.000Z',
+          idleExpiresAt: '2026-12-06T14:00:00.000Z',
+          createdAt: '2026-12-06T10:00:00.000Z',
+        },
+      ],
+    });
+    mockedDashboardService.requestChangeEmailOtp.mockResolvedValue({
+      emailMasked: 'n***@platform.test',
+      emailSent: true,
+      expiresInMinutes: 10,
+      cooldownSeconds: 60,
+      message: 'A 6-digit verification code has been sent to your new email address.',
+    });
+    mockedDashboardService.changeEmail.mockResolvedValue({
+      email: 'new-admin@platform.test',
+      message: 'Email updated.',
+      revokedOtherSessionsCount: 0,
+      notificationSent: true,
+    });
+    mockedDashboardService.requestChangePasswordOtp.mockResolvedValue({
+      emailMasked: 'n***@platform.test',
+      emailSent: true,
+      expiresInMinutes: 10,
+      cooldownSeconds: 60,
+      message: 'A 6-digit verification code has been sent to your registered email address.',
+    });
+    mockedDashboardService.changePassword.mockResolvedValue({
+      message: 'Password updated.',
+      revokedOtherSessionsCount: 0,
+      notificationSent: true,
+    });
+
+    window.history.pushState({}, '', '/admin/settings');
+    render(<App />);
+
+    expect(await screen.findByText('Change Administrator Email')).toBeInTheDocument();
+    expect(screen.getByText('Change Administrator Password')).toBeInTheDocument();
+    expect(await screen.findByText('Admin Chrome')).toBeInTheDocument();
+
+    // Admin Email OTP Change
+    await user.type(screen.getByLabelText('New email address'), 'new-admin@platform.test');
+    await user.type(screen.getByLabelText('Account password'), 'Seshu@2409');
+    await user.click(screen.getByRole('button', { name: 'Send Email Verification OTP' }));
+
+    expect(
+      await screen.findByText(/Email verification code sent to n\*\*\*@platform\.test/i),
+    ).toBeInTheDocument();
+
+    for (let i = 1; i <= 6; i++) {
+      await user.type(screen.getByLabelText(`Digit ${i} of 6`), String(i));
+    }
+    await user.click(screen.getByRole('button', { name: 'Verify OTP & Update Email' }));
+
+    await waitFor(() => {
+      expect(mockedDashboardService.changeEmail).toHaveBeenCalledWith(
+        {
+          currentPassword: 'Seshu@2409',
+          newEmail: 'new-admin@platform.test',
+          otp: '123456',
+        },
+        'admin-csrf-1',
+      );
+    });
+
+    // Admin Password OTP Change with progressive indicator
+    await user.type(screen.getByLabelText('Current password'), 'Seshu@2409');
+    await user.type(screen.getByLabelText('New password'), 'SeshuNew@2410');
+    await user.type(screen.getByLabelText('Confirm new password'), 'SeshuNew@2410');
+    await user.click(screen.getByRole('button', { name: 'Send Verification OTP' }));
+
+    expect(
+      await screen.findByText(/Verification code sent to n\*\*\*@platform\.test/i),
+    ).toBeInTheDocument();
+
+    for (let i = 1; i <= 6; i++) {
+      await user.type(screen.getByLabelText(`Digit ${i} of 6`), '6');
+    }
+    await user.click(screen.getByRole('button', { name: 'Verify OTP & Update Password' }));
+
+    await waitFor(() => {
+      expect(mockedDashboardService.changePassword).toHaveBeenCalledWith(
+        {
+          currentPassword: 'Seshu@2409',
+          otp: '666666',
+          newPassword: 'SeshuNew@2410',
+          confirmNewPassword: 'SeshuNew@2410',
+        },
+        'admin-csrf-1',
       );
     });
   });

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { otpSchema, strongPasswordSchema } from './auth.validator';
+import { normalizedEmailSchema, otpSchema, strongPasswordSchema } from './auth.validator';
 
 function isValidIanaTimezone(timezone: string): boolean {
   try {
@@ -75,6 +75,27 @@ export const changePasswordBodySchema = z
     path: ['newPassword'],
   });
 
+export const requestChangeEmailOtpBodySchema = z
+  .object({
+    currentPassword: z
+      .string()
+      .min(1, 'Current password is required')
+      .max(128, 'Password length exceeds maximum limit'),
+    newEmail: normalizedEmailSchema,
+  })
+  .strict();
+
+export const changeEmailBodySchema = z
+  .object({
+    currentPassword: z
+      .string()
+      .min(1, 'Current password is required')
+      .max(128, 'Password length exceeds maximum limit'),
+    newEmail: normalizedEmailSchema,
+    otp: otpSchema,
+  })
+  .strict();
+
 export const sessionIdParamSchema = z.object({
   sessionId: z.string().uuid('Session ID must be a valid UUID'),
 });
@@ -113,6 +134,8 @@ export const userActivityQuerySchema = z.object({
 export type UpdateProfileInput = z.infer<typeof updateProfileBodySchema>;
 export type RequestChangePasswordOtpInput = z.infer<typeof requestChangePasswordOtpBodySchema>;
 export type ChangePasswordInput = z.infer<typeof changePasswordBodySchema>;
+export type RequestChangeEmailOtpInput = z.infer<typeof requestChangeEmailOtpBodySchema>;
+export type ChangeEmailInput = z.infer<typeof changeEmailBodySchema>;
 export type UpdateNotificationPreferencesInput = z.infer<
   typeof updateNotificationPreferencesBodySchema
 >;

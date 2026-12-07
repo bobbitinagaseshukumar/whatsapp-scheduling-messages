@@ -1,4 +1,10 @@
-import type { Path, UseFormClearErrors, UseFormRegister, UseFormTrigger } from 'react-hook-form';
+import type {
+  FieldValues,
+  Path,
+  UseFormClearErrors,
+  UseFormRegister,
+  UseFormTrigger,
+} from 'react-hook-form';
 import { z } from 'zod';
 
 export const emailSchema = z
@@ -80,25 +86,25 @@ export type ResetPasswordFormValues = z.infer<typeof resetPasswordFormSchema>;
  * showing red errors on the first keystroke; while an error is visible, typing clears
  * it immediately once corrected.
  */
-export function registerLiveEmailField<TFieldValues extends { email: string }>(
+export function registerLiveEmailField<TFieldValues extends FieldValues>(
   registerFn: UseFormRegister<TFieldValues>,
   triggerFn: UseFormTrigger<TFieldValues>,
   clearErrorsFn: UseFormClearErrors<TFieldValues>,
   hasEmailError = false,
+  fieldName: Path<TFieldValues> = 'email' as Path<TFieldValues>,
 ) {
-  const emailField = 'email' as Path<TFieldValues>;
-  return registerFn(emailField, {
+  return registerFn(fieldName, {
     onChange: (event: { target: { value: string } }) => {
       const trimmed = event.target.value.trim();
       if (trimmed.length === 0) {
-        clearErrorsFn(emailField);
+        clearErrorsFn(fieldName);
       } else if (hasEmailError) {
-        void triggerFn(emailField);
+        void triggerFn(fieldName);
       }
     },
     onBlur: (event: { target: { value: string } }) => {
       if (event.target.value.trim().length > 0) {
-        void triggerFn(emailField);
+        void triggerFn(fieldName);
       }
     },
   });

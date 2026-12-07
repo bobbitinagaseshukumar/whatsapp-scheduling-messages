@@ -12,8 +12,8 @@ import {
   verifyMigrationObjectsInTx,
 } from '../src/scripts/runMigrations';
 
-describe('database migration runner (0001-0009)', () => {
-  it('discovers and validates all nine sequential migration files including Prompt 07A, 08, 09, and 10B without destructive or n8n DDL', () => {
+describe('database migration runner (0001-0010)', () => {
+  it('discovers and validates all ten sequential migration files including Prompt 07A, 08, 09, and 10 without destructive or n8n DDL', () => {
     const files = discoverMigrationFiles();
     expect(files.map((f) => f.version)).toEqual([
       '0001',
@@ -25,6 +25,7 @@ describe('database migration runner (0001-0009)', () => {
       '0007',
       '0008',
       '0009',
+      '0010',
     ]);
     expect(() => validateMigrationFilesSafety(files)).not.toThrow();
 
@@ -33,11 +34,27 @@ describe('database migration runner (0001-0009)', () => {
     expect(migration0009.sql).toContain('CREATE TABLE IF NOT EXISTS password_change_otps');
     expect(migration0009.sql).toContain('FORCE ROW LEVEL SECURITY');
     expect(migration0009.sql).not.toContain('DELETE FROM users');
+
+    const migration0010 = files.find((f) => f.version === '0010')!;
+    expect(migration0010.sql).toContain('CREATE TABLE IF NOT EXISTS email_change_otps');
+    expect(migration0010.sql).toContain('FORCE ROW LEVEL SECURITY');
   });
 
-  it('verifies migration 0009 database objects in transaction', async () => {
+  it('verifies migration 0009 and 0010 database objects in transaction', async () => {
     const mockClient = {
       query: vi.fn(async (sql: string) => {
+        if (sql.includes("c.relname = 'email_change_otps'")) {
+          return {
+            rows: [
+              {
+                tablename: 'email_change_otps',
+                relrowsecurity: true,
+                relforcerowsecurity: true,
+              },
+            ],
+            rowCount: 1,
+          } as unknown as QueryResult;
+        }
         if (sql.includes('FROM pg_class c')) {
           return {
             rows: [
@@ -57,14 +74,22 @@ describe('database migration runner (0001-0009)', () => {
       }),
     } as unknown as PoolClient;
 
-    const verified = await verifyMigrationObjectsInTx(mockClient, '0009');
-    expect(verified).toEqual([
+    const verified0009 = await verifyMigrationObjectsInTx(mockClient, '0009');
+    expect(verified0009).toEqual([
       'col:users.firebase_uid',
       'col:users.auth_provider',
       'index:uidx_users_firebase_uid',
       'table:password_change_otps',
       'index:idx_password_change_otps_user_active',
       'policy:password_change_otps_deny_client',
+    ]);
+
+    const verified0010 = await verifyMigrationObjectsInTx(mockClient, '0010');
+    expect(verified0010).toEqual([
+      'table:email_change_otps',
+      'col:email_change_otps.new_email',
+      'index:idx_email_change_otps_user_active',
+      'policy:email_change_otps_deny_client',
     ]);
   });
 

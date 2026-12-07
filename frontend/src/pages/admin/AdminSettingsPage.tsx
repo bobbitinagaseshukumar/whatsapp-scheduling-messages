@@ -1,4 +1,5 @@
 import { Server, ShieldCheck } from 'lucide-react';
+import { ActiveSessionsCard, ChangeEmailCard, ChangePasswordCard } from '../../components/account';
 import { Badge, Card, CardHeader, Skeleton } from '../../components/common';
 import { useApiHealth } from '../../hooks/useApiHealth';
 import { useAuth } from '../../hooks/useAuth';
@@ -7,14 +8,14 @@ import { usePageMeta } from '../../hooks/usePageMeta';
 export function AdminSettingsPage() {
   usePageMeta({
     title: 'Platform Settings — Admin Portal',
-    description: 'Administrator environment readiness and security configuration overview.',
+    description: 'Administrator credentials, OTP security, and readiness overview.',
   });
 
   const { user } = useAuth();
   const { data: health, isLoading } = useApiHealth();
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-4xl space-y-6">
       <Card>
         <CardHeader
           title="Administrator Session & Governance"
@@ -25,6 +26,10 @@ export function AdminSettingsPage() {
           <div className="flex justify-between py-2.5">
             <dt className="text-slate-500">Signed-in Administrator</dt>
             <dd className="font-semibold text-navy-900">{user?.fullName}</dd>
+          </div>
+          <div className="flex justify-between py-2.5">
+            <dt className="text-slate-500">Login Email</dt>
+            <dd className="font-medium text-navy-900">{user?.email}</dd>
           </div>
           <div className="flex justify-between py-2.5">
             <dt className="text-slate-500">Role</dt>
@@ -40,6 +45,19 @@ export function AdminSettingsPage() {
           </div>
         </dl>
       </Card>
+
+      <ChangeEmailCard
+        currentEmail={user?.email}
+        title="Change Administrator Email"
+        description="Confirm your current password and verify a 6-digit OTP sent to your new email address."
+      />
+
+      <ChangePasswordCard
+        title="Change Administrator Password"
+        description="Verify your current password and confirm a 6-digit email OTP before updating your password."
+      />
+
+      <ActiveSessionsCard />
 
       <Card>
         <CardHeader

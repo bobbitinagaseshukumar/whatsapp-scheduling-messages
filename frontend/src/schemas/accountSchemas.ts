@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { otpCodeSchema, passwordPolicySchema } from './authSchemas';
+import { emailSchema, otpCodeSchema, passwordPolicySchema } from './authSchemas';
 
 export const COMMON_IANA_TIMEZONES = [
   'UTC',
@@ -89,5 +89,15 @@ export const changePasswordStepOneSchema = z
     path: ['newPassword'],
   });
 
+export const changeEmailStepOneSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required').max(128),
+  newEmail: emailSchema,
+});
+
+export const changeEmailSchema = changeEmailStepOneSchema.extend({
+  otp: otpCodeSchema,
+});
+
 export type UpdateProfileFormValues = z.infer<typeof updateProfileSchema>;
 export type ChangePasswordFormValues = z.infer<typeof changePasswordSchema>;
+export type ChangeEmailFormValues = z.infer<typeof changeEmailSchema>;

@@ -5,6 +5,8 @@ import {
   type TransactionalEmailRequest,
 } from '../integrations/brevo/brevoClient';
 import {
+  buildEmailChangedNoticeEmail,
+  buildEmailChangeOtpEmail,
   buildPasswordChangedEmail,
   buildPasswordChangeOtpEmail,
 } from '../integrations/brevo/brevoTemplates';
@@ -12,7 +14,10 @@ import {
   defaultFirebaseAuthProvider,
   type FirebaseAuthProvider,
 } from '../integrations/firebase/firebaseAdminClient';
-import { syncFirebaseUserPassword } from '../integrations/firebase/firebaseUserSync';
+import {
+  syncFirebaseUserEmail,
+  syncFirebaseUserPassword,
+} from '../integrations/firebase/firebaseUserSync';
 import {
   defaultUserDashboardRepository,
   type NotificationPreferencesRecord,
@@ -26,6 +31,7 @@ import type { PaginatedResult } from '../repositories/base.repository';
 import {
   AppError,
   BadRequestError,
+  ConflictError,
   NotFoundError,
   TooManyRequestsError,
   UnauthorizedError,
@@ -39,7 +45,9 @@ import {
   verifyPassword,
 } from '../utils/crypto';
 import type {
+  ChangeEmailInput,
   ChangePasswordInput,
+  RequestChangeEmailOtpInput,
   RequestChangePasswordOtpInput,
   UpdateNotificationPreferencesInput,
   UpdateProfileInput,
@@ -146,6 +154,21 @@ export interface RequestChangePasswordOtpResult {
 }
 
 export interface ChangePasswordResult {
+  message: string;
+  revokedOtherSessionsCount: number;
+  notificationSent: boolean;
+}
+
+export interface RequestChangeEmailOtpResult {
+  emailMasked: string;
+  emailSent: boolean;
+  expiresInMinutes: number;
+  cooldownSeconds: number;
+  message: string;
+}
+
+export interface ChangeEmailResult {
+  email: string;
   message: string;
   revokedOtherSessionsCount: number;
   notificationSent: boolean;
@@ -614,6 +637,203 @@ export class UserDashboardService {
     return {
       message:
         'Your password has been updated. All other active sessions have been signed out for your security.',
+      revokedOtherSessionsCount,
+      notificationSent,
+    };
+  }
+
+  private async ensureEmailChangeTargetAvailable(
+    credentials: UserPasswordCredentialsRecord,
+    newEmail: string,
+  ): Promise<void> {
+    if (newEmail === credentials.email.toLowerCase()) {
+      throw new BadRequestError('New email address must differ from your current email address.');
+    }
+
+    const emailTakenInDb = await this.repo.isEmailTakenByAnotherUser(newEmail, credentials.userId);
+    if (emailTakenInDb) {
+      throw new ConflictError('An account with this email address already exists.');
+    }
+
+    if (this.firebaseAuth.isConfigured()) {
+      const existingFirebase = await this.firebaseAuth.getUserByEmail(newEmail);
+      if (existingFirebase && existingFirebase.uid !== credentials.firebaseUid) {
+        throw new ConflictError('An account with this email address already exists.');
+      }
+    }
+  }
+
+  async requestChangeEmailOtp(
+    userId: string,
+    input: RequestChangeEmailOtpInput,
+    meta: RequestMetadata,
+    options?: { actorAuthTimeSeconds?: number | null },
+  ): Promise<RequestChangeEmailOtpResult> {
+    const credentials = await this.repo.getPasswordCredentials(userId);
+    if (!credentials) {
+      throw new NotFoundError('User account not found.');
+    }
+
+    const isCurrentPasswordValid = await this.verifyCurrentPasswordForUser(
+      credentials,
+      input.currentPassword,
+      options?.actorAuthTimeSeconds,
+    );
+    if (!isCurrentPasswordValid) {
+      throw new UnauthorizedError('Your current password is incorrect.');
+    }
+
+    await this.ensureEmailChangeTargetAvailable(credentials, input.newEmail);
+
+    const latest = await this.repo.getLatestEmailChangeOtp(userId);
+    if (latest && !latest.invalidatedAt && !latest.consumedAt) {
+      const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
+      if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
+        const retryAfter = env.OTP_RESEND_COOLDOWN_SECONDS - elapsedSeconds;
+        throw new TooManyRequestsError(
+          `Please wait ${retryAfter} seconds before requesting another verification code.`,
+          retryAfter,
+        );
+      }
+    }
+
+    const oneHourAgo = new Date(Date.now() - 3600_000);
+    const recentCount = await this.repo.countRecentEmailChangeOtps(userId, oneHourAgo);
+    if (recentCount >= 5) {
+      throw new TooManyRequestsError(
+        'Too many email-change verification requests. Please try again later.',
+        3600,
+      );
+    }
+
+    const otp = generateNumericOtp(6);
+    const expiresAt = new Date(Date.now() + env.OTP_EXPIRY_MINUTES * 60_000);
+    const otpId = await this.repo.issueEmailChangeOtp({
+      userId,
+      newEmail: input.newEmail,
+      otpHash: hashOtp(userId, `EMAIL_CHANGE:${input.newEmail}`, otp),
+      expiresAt,
+      maxAttempts: env.OTP_MAX_ATTEMPTS,
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+
+    const template = buildEmailChangeOtpEmail({
+      fullName: credentials.fullName,
+      newEmail: input.newEmail,
+      otp,
+      expiryMinutes: env.OTP_EXPIRY_MINUTES,
+    });
+
+    const delivery = await this.brevoSender.sendEmail({
+      toEmail: input.newEmail,
+      toName: credentials.fullName,
+      subject: template.subject,
+      htmlContent: template.htmlContent,
+      textContent: template.textContent,
+      category: 'EMAIL_CHANGE_OTP',
+    });
+
+    await this.repo
+      .recordEmailDelivery({
+        userId,
+        recipientEmail: input.newEmail,
+        category: 'EMAIL_CHANGE_OTP',
+        providerMessageId: delivery.messageId,
+        status: delivery.status,
+        errorMessage: delivery.errorMessage,
+      })
+      .catch(() => undefined);
+
+    if (delivery.status !== 'SENT') {
+      await this.repo.invalidateEmailChangeOtpById(otpId);
+      throw new AppError({
+        statusCode: delivery.status === 'NOT_CONFIGURED' ? 503 : 502,
+        code:
+          delivery.status === 'NOT_CONFIGURED'
+            ? 'EMAIL_PROVIDER_NOT_CONFIGURED'
+            : 'EMAIL_DELIVERY_FAILED',
+        message: 'Could not send email verification OTP right now. Please try again later.',
+      });
+    }
+
+    return {
+      emailMasked: maskEmail(input.newEmail),
+      emailSent: true,
+      expiresInMinutes: env.OTP_EXPIRY_MINUTES,
+      cooldownSeconds: env.OTP_RESEND_COOLDOWN_SECONDS,
+      message: 'A 6-digit verification code has been sent to your new email address.',
+    };
+  }
+
+  async changeEmail(
+    userId: string,
+    currentSessionId: string | null,
+    input: ChangeEmailInput,
+    meta: RequestMetadata,
+    options?: { actorAuthTimeSeconds?: number | null },
+  ): Promise<ChangeEmailResult> {
+    const credentials = await this.repo.getPasswordCredentials(userId);
+    if (!credentials) {
+      throw new NotFoundError('User account not found.');
+    }
+
+    const isCurrentPasswordValid = await this.verifyCurrentPasswordForUser(
+      credentials,
+      input.currentPassword,
+      options?.actorAuthTimeSeconds,
+    );
+    if (!isCurrentPasswordValid) {
+      throw new UnauthorizedError('Your current password is incorrect.');
+    }
+
+    await this.ensureEmailChangeTargetAvailable(credentials, input.newEmail);
+
+    const consumeOutcome = await this.repo.verifyEmailChangeOtpAndUpdateEmail({
+      userId,
+      currentSessionId,
+      newEmail: input.newEmail,
+      verifyHash: (expectedHash) =>
+        verifyOtpHash(expectedHash, userId, `EMAIL_CHANGE:${input.newEmail}`, input.otp),
+      onVerifiedBeforeCommit: async (creds) =>
+        syncFirebaseUserEmail({
+          firebaseAuth: this.firebaseAuth,
+          userId: creds.userId,
+          currentEmail: creds.email,
+          newEmail: input.newEmail,
+          firebaseUid: creds.firebaseUid,
+          revokeTokens: true,
+        }),
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+
+    if (consumeOutcome.status !== 'VERIFIED') {
+      mapOtpFailureToError(consumeOutcome, 'email change');
+    }
+
+    const revokedOtherSessionsCount = consumeOutcome.revokedOtherSessionsCount ?? 0;
+
+    const template = buildEmailChangedNoticeEmail({
+      fullName: credentials.fullName,
+      oldEmail: credentials.email,
+      newEmail: input.newEmail,
+    });
+    const notificationSent = await this.trySendEmail(userId, {
+      toEmail: credentials.email,
+      toName: credentials.fullName,
+      subject: template.subject,
+      htmlContent: template.htmlContent,
+      textContent: template.textContent,
+      category: 'EMAIL_CHANGED_NOTICE',
+    });
+
+    return {
+      email: input.newEmail,
+      message:
+        'Your email address has been updated. All other active sessions have been signed out for your security.',
       revokedOtherSessionsCount,
       notificationSent,
     };

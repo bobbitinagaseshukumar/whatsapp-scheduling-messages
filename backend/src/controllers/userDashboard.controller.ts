@@ -5,7 +5,9 @@ import {
 } from '../services/userDashboard.service';
 import { getRequestMeta } from '../utils/cookies';
 import type {
+  ChangeEmailInput,
   ChangePasswordInput,
+  RequestChangeEmailOtpInput,
   RequestChangePasswordOtpInput,
   UpdateNotificationPreferencesInput,
   UpdateProfileInput,
@@ -86,6 +88,39 @@ export function createUserDashboardController(
           req.actor!.userId,
           req.actor!.sessionId,
           req.body as ChangePasswordInput,
+          getRequestMeta(req),
+          { actorAuthTimeSeconds: req.actor!.authTimeSeconds ?? null },
+        );
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    requestChangeEmailOtp: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const result = await userDashboardService.requestChangeEmailOtp(
+          req.actor!.userId,
+          req.body as RequestChangeEmailOtpInput,
+          getRequestMeta(req),
+          { actorAuthTimeSeconds: req.actor!.authTimeSeconds ?? null },
+        );
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    changeEmail: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const result = await userDashboardService.changeEmail(
+          req.actor!.userId,
+          req.actor!.sessionId,
+          req.body as ChangeEmailInput,
           getRequestMeta(req),
           { actorAuthTimeSeconds: req.actor!.authTimeSeconds ?? null },
         );

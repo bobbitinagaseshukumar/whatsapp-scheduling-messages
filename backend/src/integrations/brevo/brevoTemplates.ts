@@ -253,3 +253,52 @@ export function buildPasswordChangedEmail(params: { fullName: string }): Rendere
     textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler password was changed and previous active sessions were revoked. If you did not make this change, reset your password immediately.`,
   };
 }
+
+export function buildEmailChangeOtpEmail(params: {
+  fullName: string;
+  newEmail: string;
+  otp: string;
+  expiryMinutes: number;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeNewEmail = escapeHtml(params.newEmail);
+  const safeOtp = escapeHtml(params.otp);
+  const subject = 'Confirm your new email address — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Verify New Email Address',
+      `<p>Hello ${safeName},</p>
+       <p>We received a request to change the login email address for your <strong>WhatsApp Scheduler</strong> account to <strong>${safeNewEmail}</strong>. Enter this one-time verification code to complete the update:</p>
+       <div style="margin:24px 0;padding:18px;border-radius:12px;background-color:#f0fdf4;border:1px solid #bbf7d0;text-align:center;">
+         <span style="font-size:30px;font-weight:700;letter-spacing:8px;color:#15803d;">${safeOtp}</span>
+       </div>
+       <p>This code expires in <strong>${params.expiryMinutes} minutes</strong> and can only be used once.</p>
+       <p style="font-size:13px;color:#64748b;">If you did not request this email change, you can safely ignore this message.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler email change verification code for ${params.newEmail} is: ${params.otp}\n\nThis code expires in ${params.expiryMinutes} minutes and can only be used once. If you did not request this change, you can ignore this email.`,
+  };
+}
+
+export function buildEmailChangedNoticeEmail(params: {
+  fullName: string;
+  oldEmail: string;
+  newEmail: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeOldEmail = escapeHtml(params.oldEmail);
+  const safeNewEmail = escapeHtml(params.newEmail);
+  const subject = 'Your login email address was changed — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Login Email Address Updated',
+      `<p>Hello ${safeName},</p>
+       <p>This security alert confirms that the login email address on your <strong>WhatsApp Scheduler</strong> account was changed from <strong>${safeOldEmail}</strong> to <strong>${safeNewEmail}</strong>, and previous active sessions were revoked.</p>
+       <p style="font-size:13px;color:#b91c1c;">If you did not authorize this change, please contact platform support immediately.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler login email was changed from ${params.oldEmail} to ${params.newEmail} and previous active sessions were revoked. If you did not authorize this change, contact support immediately.`,
+  };
+}

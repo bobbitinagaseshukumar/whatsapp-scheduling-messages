@@ -114,6 +114,32 @@ export interface ChangePasswordResponse {
   notificationSent: boolean;
 }
 
+export interface RequestChangeEmailOtpPayload {
+  currentPassword: string;
+  newEmail: string;
+}
+
+export interface RequestChangeEmailOtpResponse {
+  emailMasked: string;
+  emailSent: boolean;
+  expiresInMinutes: number;
+  cooldownSeconds: number;
+  message: string;
+}
+
+export interface ChangeEmailPayload {
+  currentPassword: string;
+  newEmail: string;
+  otp: string;
+}
+
+export interface ChangeEmailResponse {
+  email: string;
+  message: string;
+  revokedOtherSessionsCount: number;
+  notificationSent: boolean;
+}
+
 export interface UserSessionItem {
   id: string;
   ipAddress: string | null;

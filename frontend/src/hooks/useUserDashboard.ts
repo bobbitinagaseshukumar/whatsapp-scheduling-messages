@@ -3,7 +3,9 @@ import { ApiClientError } from '../api/client';
 import { firebaseClient } from '../integrations/firebaseClient';
 import { userDashboardService } from '../services/userDashboardService';
 import type {
+  ChangeEmailPayload,
   ChangePasswordPayload,
+  RequestChangeEmailOtpPayload,
   RequestChangePasswordOtpPayload,
   UpdateNotificationPreferencesPayload,
   UpdateProfilePayload,
@@ -169,6 +171,95 @@ export function useChangeUserPassword() {
             : error instanceof Error && error.message
               ? error.message
               : 'Unable to update your password.',
+        tone: 'error',
+      });
+    },
+  });
+}
+
+async function buildFirebaseReauthHeaders(
+  currentPassword: string,
+): Promise<Record<string, string> | undefined> {
+  if (!firebaseClient.isConfigured()) {
+    return undefined;
+  }
+  const freshToken = await firebaseClient.reauthenticateWithPassword(currentPassword);
+  return freshToken ? { Authorization: `Bearer ${freshToken}` } : undefined;
+}
+
+export function useRequestChangeEmailOtp() {
+  const { csrfToken } = useAuth();
+  const { showToast } = useToast();
+
+  return useMutation({
+    mutationFn: async (payload: RequestChangeEmailOtpPayload) => {
+      const reauthHeaders = await buildFirebaseReauthHeaders(payload.currentPassword);
+      return reauthHeaders
+        ? userDashboardService.requestChangeEmailOtp(payload, csrfToken ?? '', reauthHeaders)
+        : userDashboardService.requestChangeEmailOtp(payload, csrfToken ?? '');
+    },
+    onSuccess: (result) => {
+      showToast({
+        title: 'Verification code sent',
+        description: result.message,
+        tone: 'success',
+      });
+    },
+    onError: (error) => {
+      showToast({
+        title: 'Could not send email verification OTP',
+        description:
+          error instanceof ApiClientError
+            ? error.message
+            : error instanceof Error && error.message
+              ? error.message
+              : 'Verify your password and new email address, then try again.',
+        tone: 'error',
+      });
+    },
+  });
+}
+
+export function useChangeUserEmail() {
+  const { csrfToken, refreshSession } = useAuth();
+  const { showToast } = useToast();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (payload: ChangeEmailPayload) => {
+      const reauthHeaders = await buildFirebaseReauthHeaders(payload.currentPassword);
+      return reauthHeaders
+        ? userDashboardService.changeEmail(payload, csrfToken ?? '', reauthHeaders)
+        : userDashboardService.changeEmail(payload, csrfToken ?? '');
+    },
+    onSuccess: async (result, payload) => {
+      if (firebaseClient.isConfigured()) {
+        await firebaseClient.refreshSessionAfterEmailChange({
+          email: result.email,
+          password: payload.currentPassword,
+        });
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['userAccount'] }),
+        queryClient.invalidateQueries({ queryKey: ['userDashboard'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin'] }),
+        refreshSession(),
+      ]);
+      showToast({
+        title: 'Email address updated',
+        description: result.message,
+        tone: 'success',
+      });
+    },
+    onError: (error) => {
+      showToast({
+        title: 'Email change failed',
+        description:
+          error instanceof ApiClientError
+            ? error.message
+            : error instanceof Error && error.message
+              ? error.message
+              : 'Unable to update your email address.',
         tone: 'error',
       });
     },

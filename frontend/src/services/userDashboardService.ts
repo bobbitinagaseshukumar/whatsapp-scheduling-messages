@@ -1,9 +1,13 @@
 import { apiRequest } from '../api/client';
 import type {
+  ChangeEmailPayload,
+  ChangeEmailResponse,
   ChangePasswordPayload,
   ChangePasswordResponse,
   NotificationPreferencesResponse,
   PaginatedUserActivity,
+  RequestChangeEmailOtpPayload,
+  RequestChangeEmailOtpResponse,
   RequestChangePasswordOtpPayload,
   RequestChangePasswordOtpResponse,
   UpdateNotificationPreferencesPayload,
@@ -76,6 +80,37 @@ export const userDashboardService = {
     headers?: Record<string, string>,
   ): Promise<ChangePasswordResponse> {
     const response = await apiRequest<ChangePasswordResponse>('/account/change-password', {
+      method: 'POST',
+      body: payload,
+      csrfToken,
+      headers,
+    });
+    return response.data;
+  },
+
+  async requestChangeEmailOtp(
+    payload: RequestChangeEmailOtpPayload,
+    csrfToken: string,
+    headers?: Record<string, string>,
+  ): Promise<RequestChangeEmailOtpResponse> {
+    const response = await apiRequest<RequestChangeEmailOtpResponse>(
+      '/account/change-email/request-otp',
+      {
+        method: 'POST',
+        body: payload,
+        csrfToken,
+        headers,
+      },
+    );
+    return response.data;
+  },
+
+  async changeEmail(
+    payload: ChangeEmailPayload,
+    csrfToken: string,
+    headers?: Record<string, string>,
+  ): Promise<ChangeEmailResponse> {
+    const response = await apiRequest<ChangeEmailResponse>('/account/change-email', {
       method: 'POST',
       body: payload,
       csrfToken,

@@ -10,7 +10,9 @@ import {
   type UserDashboardService,
 } from '../services/userDashboard.service';
 import {
+  changeEmailBodySchema,
   changePasswordBodySchema,
+  requestChangeEmailOtpBodySchema,
   requestChangePasswordOtpBodySchema,
   sessionIdParamSchema,
   updateNotificationPreferencesBodySchema,
@@ -52,6 +54,22 @@ export function createAccountRouter(deps?: {
     csrfMiddleware,
     validateRequest({ body: changePasswordBodySchema }),
     controller.changePassword,
+  );
+
+  router.post(
+    '/change-email/request-otp',
+    sensitiveAccountLimiter,
+    csrfMiddleware,
+    validateRequest({ body: requestChangeEmailOtpBodySchema }),
+    controller.requestChangeEmailOtp,
+  );
+
+  router.post(
+    '/change-email',
+    sensitiveAccountLimiter,
+    csrfMiddleware,
+    validateRequest({ body: changeEmailBodySchema }),
+    controller.changeEmail,
   );
 
   router.get('/sessions', controller.listSessions);

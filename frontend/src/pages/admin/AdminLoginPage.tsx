@@ -10,7 +10,11 @@ import { ADMIN_ROUTES, AUTH_ROUTES } from '../../constants/routes';
 import { useAuth } from '../../hooks/useAuth';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { authenticateWithFirebaseAndBackend } from '../../integrations/firebaseAuthFlow';
-import { loginFormSchema, type LoginFormValues } from '../../schemas/authSchemas';
+import {
+  loginFormSchema,
+  registerLiveEmailField,
+  type LoginFormValues,
+} from '../../schemas/authSchemas';
 import { adminService } from '../../services/adminService';
 
 export function AdminLoginPage() {
@@ -37,6 +41,8 @@ export function AdminLoginPage() {
   const {
     register,
     handleSubmit,
+    trigger,
+    clearErrors,
     formState: { errors, isSubmitting },
   } = useForm<LoginFormValues>({
     resolver: zodResolver(loginFormSchema),
@@ -113,7 +119,7 @@ export function AdminLoginPage() {
           autoComplete="email"
           placeholder="admin@company.com"
           error={errors.email?.message}
-          {...register('email')}
+          {...registerLiveEmailField(register, trigger, clearErrors, Boolean(errors.email))}
         />
 
         <PasswordInput
@@ -124,14 +130,23 @@ export function AdminLoginPage() {
           {...register('password')}
         />
 
-        <label className="flex items-center gap-2 text-sm text-slate-600 cursor-pointer">
-          <input
-            type="checkbox"
-            className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-600"
-            {...register('rememberMe')}
-          />
-          <span>Keep session active</span>
-        </label>
+        <div className="flex items-center justify-between text-sm">
+          <label className="flex cursor-pointer items-center gap-2 text-slate-600">
+            <input
+              type="checkbox"
+              className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-600"
+              {...register('rememberMe')}
+            />
+            <span>Keep session active</span>
+          </label>
+
+          <Link
+            to={AUTH_ROUTES.FORGOT_PASSWORD}
+            className="font-medium text-brand-700 hover:underline"
+          >
+            Forgot password?
+          </Link>
+        </div>
 
         <Button
           type="submit"

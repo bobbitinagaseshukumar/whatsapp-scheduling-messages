@@ -220,6 +220,13 @@ export const firebaseClient = {
     await signInWithEmailAndPassword(auth, params.email, params.newPassword).catch(() => undefined);
   },
 
+  async refreshSessionAfterEmailChange(params: { email: string; password: string }): Promise<void> {
+    const auth = getFirebaseAuthInstance();
+    if (!auth) return;
+
+    await signInWithEmailAndPassword(auth, params.email, params.password).catch(() => undefined);
+  },
+
   async getCurrentIdToken(forceRefresh = false): Promise<string | null> {
     const auth = getFirebaseAuthInstance();
     if (!auth?.currentUser) return null;

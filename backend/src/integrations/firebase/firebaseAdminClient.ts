@@ -41,6 +41,7 @@ export interface FirebaseAuthProvider {
   updateUser(
     uid: string,
     updates: {
+      email?: string;
       password?: string;
       emailVerified?: boolean;
       displayName?: string;
@@ -288,6 +289,7 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
   async updateUser(
     uid: string,
     updates: {
+      email?: string;
       password?: string;
       emailVerified?: boolean;
       displayName?: string;
@@ -295,18 +297,29 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
     },
   ): Promise<FirebaseUserRecordSummary> {
     const auth = this.getAuthInstance();
-    const updated = await withTransientRetry(() => auth.updateUser(uid, updates), {
-      maxAttempts: 3,
-      baseDelayMs: this.retryDelayMs,
-      isRetryable: isRetryableFirebaseAdminError,
-    });
-    return {
-      uid: updated.uid,
-      email: (updated.email ?? '').toLowerCase(),
-      emailVerified: updated.emailVerified,
-      displayName: updated.displayName ?? undefined,
-      disabled: updated.disabled,
+    const normalizedUpdates = {
+      ...updates,
+      ...(updates.email ? { email: updates.email.toLowerCase() } : {}),
     };
+    try {
+      const updated = await withTransientRetry(() => auth.updateUser(uid, normalizedUpdates), {
+        maxAttempts: 3,
+        baseDelayMs: this.retryDelayMs,
+        isRetryable: isRetryableFirebaseAdminError,
+      });
+      return {
+        uid: updated.uid,
+        email: (updated.email ?? '').toLowerCase(),
+        emailVerified: updated.emailVerified,
+        displayName: updated.displayName ?? undefined,
+        disabled: updated.disabled,
+      };
+    } catch (error) {
+      if (extractFirebaseCode(error) === 'auth/email-already-exists') {
+        throw new ConflictError('An account with this email address already exists.');
+      }
+      throw error;
+    }
   }
 
   async deleteUser(uid: string): Promise<void> {

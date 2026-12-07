@@ -437,6 +437,45 @@ export async function verifyMigrationObjectsInTx(
       ];
     }
 
+    case '0010': {
+      const tblRes = await client.query<{
+        tablename: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname AS tablename, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = 'email_change_otps'`,
+      );
+      if (
+        tblRes.rows.length !== 1 ||
+        !tblRes.rows[0]?.relrowsecurity ||
+        !tblRes.rows[0]?.relforcerowsecurity
+      ) {
+        throw new Error(
+          'Migration 0010 verification failed: email_change_otps missing or FORCE ROW LEVEL SECURITY not enabled.',
+        );
+      }
+
+      await assertTrue(
+        client,
+        `SELECT (
+          EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'email_change_otps' AND column_name = 'new_email')
+          AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_email_change_otps_user_active')
+          AND EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'email_change_otps' AND policyname = 'email_change_otps_deny_client')
+        ) AS ok`,
+        'Migration 0010 verification failed: missing new_email column, index, or email_change_otps RLS policy.',
+      );
+
+      return [
+        'table:email_change_otps',
+        'col:email_change_otps.new_email',
+        'index:idx_email_change_otps_user_active',
+        'policy:email_change_otps_deny_client',
+      ];
+    }
+
     default:
       return [];
   }

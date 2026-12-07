@@ -268,6 +268,28 @@ export function AdminDashboardPage() {
           </ul>
         )}
       </Card>
+
+      <Card className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-sm font-semibold text-navy-900">
+            Administrator Email, Password &amp; Session Security
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-500">
+            Update your login email or password with 6-digit OTP verification and manage active
+            sessions.
+          </p>
+        </div>
+        <Link to={ADMIN_ROUTES.SETTINGS}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            rightIcon={<ArrowRight className="h-4 w-4" />}
+          >
+            Open Security Settings
+          </Button>
+        </Link>
+      </Card>
     </div>
   );
 }

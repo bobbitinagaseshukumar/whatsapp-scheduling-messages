@@ -32,6 +32,8 @@ vi.mock('../src/services/userDashboardService', () => ({
     updateProfile: vi.fn(),
     requestChangePasswordOtp: vi.fn(),
     changePassword: vi.fn(),
+    requestChangeEmailOtp: vi.fn(),
+    changeEmail: vi.fn(),
     listSessions: vi.fn(),
     revokeSession: vi.fn(),
     getNotificationPreferences: vi.fn(),
@@ -463,5 +465,86 @@ describe('Approved User Dashboard & Account Management UI (Prompt 05/10)', () =>
       await screen.findByText('Preparing an Eligible WhatsApp Business Account'),
     ).toBeInTheDocument();
     expect(screen.getByText('Support email channel not configured yet')).toBeInTheDocument();
+  });
+
+  it('supports two-step OTP email change on /dashboard/account with deferred red email validation', async () => {
+    const user = userEvent.setup();
+    mockApprovedUser('APPROVED');
+    mockedDashboardService.getProfile.mockResolvedValue({
+      userId: 'user-101',
+      email: 'alice@example.com',
+      emailVerified: true,
+      emailVerifiedAt: '2026-01-01T10:00:00.000Z',
+      role: 'USER',
+      accountStatus: 'APPROVED',
+      fullName: 'Alice Mercer',
+      displayName: null,
+      timezone: 'UTC',
+      lastLoginAt: '2026-01-02T12:00:00.000Z',
+      createdAt: '2026-01-01T09:00:00.000Z',
+      updatedAt: '2026-01-01T09:00:00.000Z',
+    });
+    mockedDashboardService.requestChangeEmailOtp.mockResolvedValue({
+      emailMasked: 'a***@example.com',
+      emailSent: true,
+      expiresInMinutes: 10,
+      cooldownSeconds: 60,
+      message: 'A 6-digit verification code has been sent to your new email address.',
+    });
+    mockedDashboardService.changeEmail.mockResolvedValue({
+      email: 'alice.new@example.com',
+      message: 'Email updated cleanly.',
+      revokedOtherSessionsCount: 0,
+      notificationSent: true,
+    });
+
+    window.history.pushState({}, '', '/dashboard/account');
+    render(<App />);
+
+    const newEmailInput = await screen.findByLabelText('New email address');
+    await user.type(newEmailInput, 'not-an-email');
+    expect(screen.queryByText('Enter a valid email address')).not.toBeInTheDocument();
+
+    await user.tab();
+    expect(await screen.findByText('Enter a valid email address')).toBeInTheDocument();
+
+    await user.clear(newEmailInput);
+    await user.type(newEmailInput, 'alice.new@example.com');
+    await waitFor(() => {
+      expect(screen.queryByText('Enter a valid email address')).not.toBeInTheDocument();
+    });
+
+    await user.type(screen.getByLabelText('Account password'), 'CurrentStrong!123');
+    await user.click(screen.getByRole('button', { name: 'Send Email Verification OTP' }));
+
+    await waitFor(() => {
+      expect(mockedDashboardService.requestChangeEmailOtp).toHaveBeenCalledWith(
+        {
+          currentPassword: 'CurrentStrong!123',
+          newEmail: 'alice.new@example.com',
+        },
+        'user-csrf-101',
+      );
+    });
+
+    expect(
+      await screen.findByText(/Email verification code sent to a\*\*\*@example\.com/i),
+    ).toBeInTheDocument();
+
+    for (let i = 1; i <= 6; i++) {
+      await user.type(screen.getByLabelText(`Digit ${i} of 6`), String(i));
+    }
+    await user.click(screen.getByRole('button', { name: 'Verify OTP & Update Email' }));
+
+    await waitFor(() => {
+      expect(mockedDashboardService.changeEmail).toHaveBeenCalledWith(
+        {
+          currentPassword: 'CurrentStrong!123',
+          newEmail: 'alice.new@example.com',
+          otp: '123456',
+        },
+        'user-csrf-101',
+      );
+    });
   });
 });

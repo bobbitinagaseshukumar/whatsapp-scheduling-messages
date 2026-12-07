@@ -1,7 +1,8 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { CheckCircle2, Info, Save } from 'lucide-react';
+import { CheckCircle2, Save } from 'lucide-react';
 import { useEffect, useMemo } from 'react';
 import { useForm } from 'react-hook-form';
+import { ChangeEmailCard } from '../../components/account';
 import {
   Badge,
   Button,
@@ -131,14 +132,6 @@ export function UserAccountPage() {
             </p>
           </div>
         </div>
-
-        <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
-          <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
-          <p>
-            Your login email address is read-only here because changing an account email requires
-            re-verification and security review.
-          </p>
-        </div>
       </Card>
 
       <Card>
@@ -201,6 +194,8 @@ export function UserAccountPage() {
           </div>
         </form>
       </Card>
+
+      <ChangeEmailCard currentEmail={profile.email} />
     </div>
   );
 }
