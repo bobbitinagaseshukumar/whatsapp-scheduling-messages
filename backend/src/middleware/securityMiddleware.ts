@@ -21,16 +21,31 @@ export function createApiRateLimiter(maxRequests = env.RATE_LIMIT_MAX_REQUESTS):
   });
 }
 
+export function getAllowedCorsOrigins(frontendUrl: string = env.FRONTEND_URL): string[] {
+  return frontendUrl
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
 export function applySecurityMiddleware(app: Express): void {
   if (env.TRUST_PROXY) {
     app.set('trust proxy', 1);
   }
 
+  const allowedOrigins = new Set(getAllowedCorsOrigins(env.FRONTEND_URL));
+
   app.disable('x-powered-by');
   app.use(helmet());
   app.use(
     cors({
-      origin: env.FRONTEND_URL,
+      origin: (requestOrigin, callback) => {
+        if (!requestOrigin || allowedOrigins.has(requestOrigin.replace(/\/+$/, ''))) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Request-Id'],

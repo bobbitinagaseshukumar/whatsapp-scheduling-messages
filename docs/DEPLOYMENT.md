@@ -30,16 +30,20 @@ Maintain strictly isolated **Development**, **Staging (optional)**, and **Produc
 
 ## 3. Backend Deployment (Render)
 
-- **Root Directory:** `backend` (see root `render.yaml`)
-- **Build Command:** `npm ci && npm run build`
-- **Start Command:** `npm run start` (`node dist/server.js`)
+- **Root Directory:** _(leave blank / monorepo root so `npm ci` uses the root `package-lock.json`)_
+- **Build Command:** `npm ci && npm --workspace=backend run build`
+- **Start Command:** `npm --workspace=backend run start` (`node dist/server.js` via root `render.yaml`) — **never** run `npm run dev` on Render
 - **Health Check Path:** `/api/v1/health`
 - **Readiness Endpoint:** `/api/v1/health/ready`
+- **Required Encryption, Firebase & Brevo Environment Variables:**
+  - `WHATSAPP_TOKEN_ENCRYPTION_KEY` _(32-byte key; must match Supabase Edge Secrets)_ and `WHATSAPP_TOKEN_ENCRYPTION_KEY_VERSION=v1`
+  - `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` (`\n`-escaped PEM), and `FIREBASE_WEB_API_KEY`
+  - `BREVO_API_KEY`, verified `BREVO_SENDER_EMAIL`, and `BREVO_SENDER_NAME`
 - **Production Security & Cross-Origin Cookie Settings (Vercel ↔ Render):**
   Because Vercel (`https://<app>.vercel.app` or custom web origin) and Render (`https://<api>.onrender.com`) typically run on **different origins/sites**:
   - `NODE_ENV=production`
   - `TRUST_PROXY=true` (required behind Render TLS reverse proxy so rate limiters and secure cookies work accurately)
-  - `FRONTEND_URL` set strictly to the exact Vercel origin (e.g. `https://app.example.com`)
+  - `FRONTEND_URL` set to your exact Vercel origin(s) (comma-separated if multiple, trailing slashes trimmed automatically)
   - `COOKIE_SECURE=true`
   - `COOKIE_SAME_SITE=none` (required when Vercel and Render do not share the same eTLD+1 parent domain; if using subdomains like `app.yourdomain.com` + `api.yourdomain.com`, `COOKIE_SAME_SITE=lax` with `COOKIE_DOMAIN=.yourdomain.com` is supported)
   - `SESSION_SECRET` and `CSRF_SECRET` set to independent 32+ character cryptographically random strings

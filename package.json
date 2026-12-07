@@ -11,6 +11,8 @@
     "dev": "concurrently --names \"WEB,API\" --prefix-colors \"green,blue\" \"npm run dev:frontend\" \"npm run dev:backend\"",
     "dev:frontend": "npm --workspace=frontend run dev",
     "dev:backend": "npm --workspace=backend run dev",
+    "start": "npm --workspace=backend run start",
+    "start:backend": "npm --workspace=backend run start",
     "build": "npm --workspace=backend run build && npm --workspace=frontend run build",
     "build:frontend": "npm --workspace=frontend run build",
     "build:backend": "npm --workspace=backend run build",

@@ -2,15 +2,20 @@ services:
   - type: web
     name: whatsapp-scheduler-api
     runtime: node
-    rootDir: backend
-    buildCommand: npm ci && npm run build
-    startCommand: npm run start
+    buildCommand: npm ci && npm --workspace=backend run build
+    startCommand: npm --workspace=backend run start
     healthCheckPath: /api/v1/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 10000
+      - key: TRUST_PROXY
+        value: 'true'
+      - key: COOKIE_SECURE
+        value: 'true'
+      - key: COOKIE_SAME_SITE
+        value: none
       - key: FRONTEND_URL
         sync: false
       - key: SUPABASE_URL
@@ -19,23 +24,47 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: whatsapp-media
       - key: DATABASE_URL
         sync: false
       - key: SESSION_SECRET
         sync: false
       - key: CSRF_SECRET
         sync: false
-      - key: ENCRYPTION_KEY
+      - key: WHATSAPP_TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: WHATSAPP_TOKEN_ENCRYPTION_KEY_VERSION
+        value: v1
+      - key: WHATSAPP_TOKEN_PREVIOUS_KEYS
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_CLIENT_EMAIL
+        sync: false
+      - key: FIREBASE_PRIVATE_KEY
+        sync: false
+      - key: FIREBASE_WEB_API_KEY
         sync: false
       - key: BREVO_API_KEY
         sync: false
       - key: BREVO_SENDER_EMAIL
         sync: false
+      - key: BREVO_SENDER_NAME
+        value: WhatsApp Scheduler
       - key: META_APP_ID
         sync: false
       - key: META_APP_SECRET
         sync: false
+      - key: META_CONFIG_ID
+        sync: false
+      - key: META_GRAPH_API_VERSION
+        value: v22.0
       - key: META_WEBHOOK_VERIFY_TOKEN
         sync: false
+      - key: N8N_WEBHOOK_BASE_URL
+        sync: false
       - key: N8N_WEBHOOK_SECRET
+        sync: false
+      - key: N8N_DISPATCH_API_KEY
         sync: false

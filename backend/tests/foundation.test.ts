@@ -39,6 +39,13 @@ describe('Environment parsing & integration readiness', () => {
       FIREBASE_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----',
     });
     expect(getIntegrationReadiness(configured).firebase).toBe('configured');
+
+    const normalizedOrigins = parseEnv({
+      FRONTEND_URL: 'https://app.example.com/, https://preview.example.com/',
+    });
+    expect(normalizedOrigins.FRONTEND_URL).toBe(
+      'https://app.example.com,https://preview.example.com',
+    );
   });
 
   it('marks integrations as configured only when required variables exist', () => {

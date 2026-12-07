@@ -54,7 +54,23 @@ export const envSchema = z
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     PORT: z.coerce.number().int().min(1).max(65535).default(4000),
     API_PREFIX: z.string().trim().min(1).default('/api/v1'),
-    FRONTEND_URL: z.string().trim().url().default('http://localhost:5173'),
+    FRONTEND_URL: z
+      .string()
+      .trim()
+      .default('http://localhost:5173')
+      .transform((value) =>
+        value
+          .split(',')
+          .map((origin) => origin.trim().replace(/\/+$/, ''))
+          .filter(Boolean)
+          .join(','),
+      )
+      .refine(
+        (value) =>
+          value.length > 0 &&
+          value.split(',').every((origin) => z.string().url().safeParse(origin).success),
+        'FRONTEND_URL must be one or more comma-separated valid URLs',
+      ),
     TRUST_PROXY: booleanFlag,
 
     // Supabase & PostgreSQL
