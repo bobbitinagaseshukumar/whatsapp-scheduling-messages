@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { env } from '../config/env';
 import { defaultBrevoSender, type BrevoEmailSender } from '../integrations/brevo/brevoClient';
 import {
+  buildAdminLoginOtpEmail,
+  buildAdminNewApprovalAlertEmail,
   buildEmailVerifiedPendingApprovalEmail,
   buildPasswordChangedEmail,
   buildPasswordResetOtpEmail,
@@ -40,7 +42,9 @@ import {
   hashOtp,
   hashPassword,
   maskEmail,
+  signAdminLoginChallengeToken,
   signAuthContextToken,
+  verifyAdminLoginChallengeToken,
   verifyAuthContextToken,
   verifyCsrfTokenHash,
   verifyOtpHash,
@@ -104,14 +108,22 @@ export interface LoginOutcome {
   migratedToFirebase?: boolean;
 }
 
+export interface AdminLoginOtpChallengeOutcome {
+  authenticated: false;
+  otpRequired: true;
+  challengeToken: string;
+  emailMasked: string;
+  expiresInMinutes: number;
+  cooldownSeconds: number;
+  message: string;
+}
+
+export type LoginStepOutcome =
+  ({ authenticated: true } & LoginOutcome) | AdminLoginOtpChallengeOutcome;
+
 export type GoogleAuthOutcome =
-  | {
-      authenticated: true;
-      user: SafeUserProfile;
-      sessionToken: string;
-      csrfToken: string;
-      sessionExpiresAt: Date;
-    }
+  | ({ authenticated: true } & LoginOutcome)
+  | AdminLoginOtpChallengeOutcome
   | {
       authenticated: false;
       pendingApproval: true;
@@ -633,6 +645,8 @@ export class AuthService {
       errorMessage: delivery.errorMessage,
     });
 
+    await this.notifyAdminsOfPendingApproval(outcome.user, 'EMAIL_OTP');
+
     return {
       accountStatus: outcome.user.accountStatus,
       emailVerified: true,
@@ -739,7 +753,7 @@ export class AuthService {
     input: LoginInput,
     meta: RequestMetaContext = {},
     options?: { allowedRoles?: readonly UserRole[]; auditActionOverride?: string },
-  ): Promise<LoginOutcome> {
+  ): Promise<LoginStepOutcome> {
     let user: AuthUserRecord | null = null;
     let migratedToFirebase = false;
 
@@ -806,25 +820,123 @@ export class AuthService {
       migratedToFirebase = migratedToFirebase || jitResult.migrated;
     }
 
-    return this.finalizeLoginSession(user, {
+    this.assertUserCanAuthenticate(user);
+    const authMethod = input.firebaseIdToken ? 'firebase' : 'password';
+
+    if (isAdminRole(user.role)) {
+      return this.issueAdminLoginOtpChallenge(
+        user,
+        {
+          rememberMe: Boolean(input.rememberMe),
+          authMethod,
+          migratedToFirebase,
+          enforceCooldown: false,
+        },
+        meta,
+      );
+    }
+
+    const outcome = await this.finalizeLoginSession(user, {
       rememberMe: input.rememberMe,
-      authMethod: input.firebaseIdToken ? 'firebase' : 'password',
+      authMethod,
       migratedToFirebase,
       auditActionOverride: options?.auditActionOverride,
       meta,
     });
+
+    return {
+      authenticated: true,
+      ...outcome,
+    };
   }
 
-  private async finalizeLoginSession(
-    user: AuthUserRecord,
-    params: {
-      rememberMe?: boolean;
-      authMethod: 'firebase' | 'password' | 'google';
-      migratedToFirebase?: boolean;
-      auditActionOverride?: string;
-      meta: RequestMetaContext;
-    },
+  async verifyAdminLoginOtp(
+    input: { challengeToken: string; otp: string },
+    meta: RequestMetaContext = {},
   ): Promise<LoginOutcome> {
+    const challenge = verifyAdminLoginChallengeToken(input.challengeToken);
+    if (!challenge) {
+      throw new UnauthorizedError(
+        'Your administrator verification session expired or is invalid. Please sign in again.',
+      );
+    }
+
+    const user = await this.repository.findActiveUserById(challenge.userId);
+    if (!user) {
+      throw new UnauthorizedError(
+        'Your administrator verification session expired or is invalid. Please sign in again.',
+      );
+    }
+
+    if (!isAdminRole(user.role)) {
+      throw new ForbiddenError('Administrator privileges are required to access this portal.');
+    }
+
+    this.assertUserCanAuthenticate(user);
+
+    if (!this.repository.verifyAdminLoginOtpAndConsume) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_LOGIN_OTP_UNSUPPORTED',
+        message: 'Administrator login OTP verification is not available.',
+      });
+    }
+
+    const outcome = await this.repository.verifyAdminLoginOtpAndConsume({
+      userId: user.id,
+      challengeId: challenge.challengeId,
+      verifyHash: (expectedHash) => verifyOtpHash(expectedHash, user.id, 'ADMIN_LOGIN', input.otp),
+    });
+
+    if (outcome.status !== 'VERIFIED') {
+      mapOtpFailureToError(outcome, 'administrator verification');
+    }
+
+    return this.finalizeLoginSession(outcome.user ?? user, {
+      rememberMe: challenge.rememberMe,
+      authMethod: challenge.authMethod,
+      migratedToFirebase: challenge.migratedToFirebase,
+      auditActionOverride: 'ADMIN_LOGIN_SUCCEEDED',
+      meta,
+    });
+  }
+
+  async resendAdminLoginOtp(
+    input: { challengeToken: string },
+    meta: RequestMetaContext = {},
+  ): Promise<AdminLoginOtpChallengeOutcome> {
+    const challenge = verifyAdminLoginChallengeToken(input.challengeToken);
+    if (!challenge) {
+      throw new UnauthorizedError(
+        'Your administrator verification session expired or is invalid. Please sign in again.',
+      );
+    }
+
+    const user = await this.repository.findActiveUserById(challenge.userId);
+    if (!user) {
+      throw new UnauthorizedError(
+        'Your administrator verification session expired or is invalid. Please sign in again.',
+      );
+    }
+
+    if (!isAdminRole(user.role)) {
+      throw new ForbiddenError('Administrator privileges are required to access this portal.');
+    }
+
+    this.assertUserCanAuthenticate(user);
+
+    return this.issueAdminLoginOtpChallenge(
+      user,
+      {
+        rememberMe: challenge.rememberMe,
+        authMethod: challenge.authMethod,
+        enforceCooldown: true,
+      },
+      meta,
+    );
+  }
+
+  private assertUserCanAuthenticate(user: AuthUserRecord): void {
     if (!user.emailVerified || user.accountStatus === ACCOUNT_STATUSES.EMAIL_VERIFICATION_PENDING) {
       throw new AuthAccountStateError({
         code: 'EMAIL_NOT_VERIFIED',
@@ -862,6 +974,217 @@ export class AuthService {
         emailMasked: maskEmail(user.email),
       });
     }
+  }
+
+  private async issueAdminLoginOtpChallenge(
+    user: AuthUserRecord,
+    params: {
+      rememberMe: boolean;
+      authMethod: 'firebase' | 'password' | 'google';
+      migratedToFirebase?: boolean;
+      enforceCooldown: boolean;
+    },
+    meta: RequestMetaContext,
+  ): Promise<AdminLoginOtpChallengeOutcome> {
+    if (
+      !this.repository.issueAdminLoginOtp ||
+      !this.repository.invalidateAdminLoginOtpById ||
+      !this.repository.getLatestAdminLoginOtp ||
+      !this.repository.countRecentAdminLoginOtps
+    ) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_LOGIN_OTP_UNSUPPORTED',
+        message: 'Administrator login OTP issuance is not available.',
+      });
+    }
+
+    if (params.enforceCooldown) {
+      const latest = await this.repository.getLatestAdminLoginOtp(user.id);
+      if (latest) {
+        const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
+        if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
+          throw new TooManyRequestsError(
+            `Please wait ${env.OTP_RESEND_COOLDOWN_SECONDS - elapsedSeconds} seconds before requesting another administrator code.`,
+          );
+        }
+      }
+
+      const oneHourAgo = new Date(Date.now() - 3600_000);
+      const recentCount = await this.repository.countRecentAdminLoginOtps(user.id, oneHourAgo);
+      if (recentCount >= 10) {
+        throw new TooManyRequestsError(
+          'Hourly administrator verification code limit reached. Please try again later.',
+        );
+      }
+    }
+
+    const otp = generateNumericOtp();
+    const otpHash = hashOtp(user.id, 'ADMIN_LOGIN', otp);
+    const expiresAt = new Date(Date.now() + env.OTP_EXPIRY_MINUTES * 60_000);
+
+    const challengeId = await this.repository.issueAdminLoginOtp({
+      userId: user.id,
+      otpHash,
+      expiresAt,
+      maxAttempts: env.OTP_MAX_ATTEMPTS,
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+
+    const template = buildAdminLoginOtpEmail({
+      fullName: user.fullName,
+      otp,
+      expiryMinutes: env.OTP_EXPIRY_MINUTES,
+    });
+
+    const delivery = await this.emailSender.sendEmail({
+      toEmail: user.email,
+      toName: user.fullName,
+      subject: template.subject,
+      htmlContent: template.htmlContent,
+      textContent: template.textContent,
+      category: 'ADMIN_LOGIN_OTP',
+    });
+
+    await this.repository.recordEmailDelivery({
+      userId: user.id,
+      recipientEmail: user.email,
+      category: 'ADMIN_LOGIN_OTP',
+      providerMessageId: delivery.messageId,
+      status: delivery.status,
+      errorMessage: delivery.errorMessage,
+    });
+
+    if (delivery.status !== 'SENT') {
+      await this.repository.invalidateAdminLoginOtpById(challengeId);
+      if (delivery.status === 'NOT_CONFIGURED') {
+        throw new AppError({
+          statusCode: 503,
+          code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+          message:
+            'Email delivery service is not configured. Administrator login OTP verification cannot proceed.',
+        });
+      }
+      throw new AppError({
+        statusCode: 502,
+        code: 'EMAIL_DELIVERY_FAILED',
+        message:
+          'Unable to send administrator verification code email right now. Please try again.',
+      });
+    }
+
+    const challengeToken = signAdminLoginChallengeToken(
+      {
+        userId: user.id,
+        challengeId,
+        rememberMe: params.rememberMe,
+        authMethod: params.authMethod,
+        ...(params.migratedToFirebase ? { migratedToFirebase: true } : {}),
+      },
+      env.OTP_EXPIRY_MINUTES * 60,
+    );
+
+    return {
+      authenticated: false,
+      otpRequired: true,
+      challengeToken,
+      emailMasked: maskEmail(user.email),
+      expiresInMinutes: env.OTP_EXPIRY_MINUTES,
+      cooldownSeconds: env.OTP_RESEND_COOLDOWN_SECONDS,
+      message: 'A 6-digit verification code has been sent to your administrator email address.',
+    };
+  }
+
+  private async notifyAdminsOfPendingApproval(
+    applicant: AuthUserRecord,
+    verificationMethod: 'EMAIL_OTP' | 'GOOGLE',
+  ): Promise<void> {
+    try {
+      const dbAdmins = (await this.repository.listActiveAdminRecipients?.()) ?? [];
+      const recipientsByEmail = new Map<
+        string,
+        { userId: string | null; email: string; fullName: string }
+      >();
+
+      for (const admin of dbAdmins) {
+        const key = admin.email.trim().toLowerCase();
+        if (key) {
+          recipientsByEmail.set(key, {
+            userId: admin.id,
+            email: admin.email,
+            fullName: admin.fullName,
+          });
+        }
+      }
+
+      if (env.ADMIN_NOTIFICATION_EMAIL) {
+        const configuredEmail = env.ADMIN_NOTIFICATION_EMAIL.trim().toLowerCase();
+        if (configuredEmail && !recipientsByEmail.has(configuredEmail)) {
+          recipientsByEmail.set(configuredEmail, {
+            userId: null,
+            email: configuredEmail,
+            fullName: 'Administrator',
+          });
+        }
+      }
+
+      if (recipientsByEmail.size === 0) {
+        return;
+      }
+
+      const primaryFrontendUrl = env.FRONTEND_URL.split(',')[0] ?? 'http://localhost:5173';
+      const approvalsUrl = `${primaryFrontendUrl.replace(/\/$/, '')}/admin/approvals`;
+      const template = buildAdminNewApprovalAlertEmail({
+        applicantName: applicant.fullName,
+        applicantEmail: applicant.email,
+        signupMethod: verificationMethod,
+        approvalsUrl,
+      });
+
+      await Promise.allSettled(
+        Array.from(recipientsByEmail.values()).map(async (recipient) => {
+          const delivery = await this.emailSender.sendEmail({
+            toEmail: recipient.email,
+            toName: recipient.fullName,
+            subject: template.subject,
+            htmlContent: template.htmlContent,
+            textContent: template.textContent,
+            category: 'NEW_APPROVAL_REQUEST_ALERT',
+          });
+
+          await this.repository
+            .recordEmailDelivery({
+              userId: recipient.userId ?? applicant.id,
+              recipientEmail: recipient.email,
+              category: 'NEW_APPROVAL_REQUEST_ALERT',
+              providerMessageId: delivery.messageId,
+              status: delivery.status,
+              errorMessage: delivery.errorMessage,
+            })
+            .catch(() => undefined);
+        }),
+      );
+    } catch (error) {
+      logger.warn('Failed sending administrator approval notification alert', {
+        applicantUserId: applicant.id,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  }
+
+  private async finalizeLoginSession(
+    user: AuthUserRecord,
+    params: {
+      rememberMe?: boolean;
+      authMethod: 'firebase' | 'password' | 'google';
+      migratedToFirebase?: boolean;
+      auditActionOverride?: string;
+      meta: RequestMetaContext;
+    },
+  ): Promise<LoginOutcome> {
+    this.assertUserCanAuthenticate(user);
 
     const sessionId = crypto.randomUUID();
     const sessionToken = generateOpaqueToken(32);
@@ -917,6 +1240,7 @@ export class AuthService {
   async authenticateWithGoogle(
     input: { firebaseIdToken: string; rememberMe?: boolean },
     meta: RequestMetaContext = {},
+    options?: { allowedRoles?: readonly UserRole[] },
   ): Promise<GoogleAuthOutcome> {
     if (!this.firebaseAuth.isConfigured()) {
       throw new IntegrationNotConfiguredError('Firebase Authentication');
@@ -929,6 +1253,35 @@ export class AuthService {
 
     const resolved = await this.resolveOrLinkUserFromDecodedToken(decoded, meta);
     if (resolved.user) {
+      if (options?.allowedRoles && !options.allowedRoles.includes(resolved.user.role)) {
+        await this.repository.recordAuditLog({
+          actorUserId: resolved.user.id,
+          targetUserId: resolved.user.id,
+          action: 'ADMIN_LOGIN_DENIED_ROLE',
+          entityType: 'users',
+          entityId: resolved.user.id,
+          metadata: { role: resolved.user.role, authMethod: 'google' },
+          requestId: meta.requestId,
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        });
+        throw new ForbiddenError('Administrator privileges are required to access this portal.');
+      }
+
+      this.assertUserCanAuthenticate(resolved.user);
+
+      if (isAdminRole(resolved.user.role)) {
+        return this.issueAdminLoginOtpChallenge(
+          resolved.user,
+          {
+            rememberMe: Boolean(input.rememberMe),
+            authMethod: 'google',
+            enforceCooldown: false,
+          },
+          meta,
+        );
+      }
+
       const outcome = await this.finalizeLoginSession(resolved.user, {
         rememberMe: input.rememberMe,
         authMethod: 'google',
@@ -937,11 +1290,12 @@ export class AuthService {
 
       return {
         authenticated: true,
-        user: outcome.user,
-        sessionToken: outcome.sessionToken,
-        csrfToken: outcome.csrfToken,
-        sessionExpiresAt: outcome.sessionExpiresAt,
+        ...outcome,
       };
+    }
+
+    if (options?.allowedRoles) {
+      throw new ForbiddenError('Administrator privileges are required to access this portal.');
     }
 
     if (!this.repository.createGooglePendingApprovalUser) {
@@ -994,6 +1348,8 @@ export class AuthService {
       status: delivery.status,
       errorMessage: delivery.errorMessage,
     });
+
+    await this.notifyAdminsOfPendingApproval(createdUser, 'GOOGLE');
 
     return {
       authenticated: false,

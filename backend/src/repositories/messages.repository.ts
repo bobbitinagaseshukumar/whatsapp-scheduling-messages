@@ -1315,14 +1315,17 @@ export class PgMessagesRepository implements MessagesRepository {
     return withTransaction(async (client) => {
       const res = await client.query<ScheduledMessageRow>(
         `WITH due AS (
-           SELECT id
-           FROM scheduled_messages
-           WHERE status = 'SCHEDULED'
-             AND scheduled_for_utc <= NOW()
-             AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-             AND (lock_expires_at IS NULL OR lock_expires_at < NOW())
-           ORDER BY scheduled_for_utc ASC
-           FOR UPDATE SKIP LOCKED
+           SELECT sm.id
+           FROM scheduled_messages sm
+           JOIN users u ON u.id = sm.user_id
+           WHERE sm.status = 'SCHEDULED'
+             AND sm.scheduled_for_utc <= NOW()
+             AND (sm.next_retry_at IS NULL OR sm.next_retry_at <= NOW())
+             AND (sm.lock_expires_at IS NULL OR sm.lock_expires_at < NOW())
+             AND u.account_status = 'APPROVED'
+             AND u.deleted_at IS NULL
+           ORDER BY sm.scheduled_for_utc ASC
+           FOR UPDATE OF sm SKIP LOCKED
            LIMIT $1
          )
          UPDATE scheduled_messages sm

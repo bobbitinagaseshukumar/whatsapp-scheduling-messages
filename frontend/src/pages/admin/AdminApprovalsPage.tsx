@@ -1,4 +1,4 @@
-import { CheckCircle2, Eye, Search, XCircle } from 'lucide-react';
+import { CheckCircle2, Eye, Search, Trash2, XCircle } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -13,6 +13,7 @@ import {
   Card,
   EmptyState,
   Input,
+  Modal,
   Skeleton,
   Table,
   type TableColumn,
@@ -21,6 +22,8 @@ import { ADMIN_ROUTES } from '../../constants/routes';
 import {
   useAdminApprovals,
   useApproveRegistrationMutation,
+  useDeleteApprovalMutation,
+  usePurgeApprovalsMutation,
   useRejectRegistrationMutation,
 } from '../../hooks/useAdmin';
 import { usePageMeta } from '../../hooks/usePageMeta';
@@ -44,6 +47,11 @@ export function AdminApprovalsPage() {
     mode: Extract<AdminActionMode, 'approve' | 'reject'>;
     item: AdminApprovalItem;
   } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { mode: 'single'; item: AdminApprovalItem }
+    | { mode: 'purge'; status: 'REVIEWED' | 'ALL'; title: string; description: string }
+    | null
+  >(null);
 
   const approvalsQuery = useAdminApprovals({
     status: statusFilter,
@@ -54,6 +62,18 @@ export function AdminApprovalsPage() {
 
   const approveMutation = useApproveRegistrationMutation();
   const rejectMutation = useRejectRegistrationMutation();
+  const deleteApprovalMutation = useDeleteApprovalMutation();
+  const purgeApprovalsMutation = usePurgeApprovalsMutation();
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    if (deleteTarget.mode === 'single') {
+      await deleteApprovalMutation.mutateAsync(deleteTarget.item.approvalId);
+    } else {
+      await purgeApprovalsMutation.mutateAsync(deleteTarget.status);
+    }
+    setDeleteTarget(null);
+  };
 
   const handleConfirm = async (payload: { reason?: string; internalNote?: string }) => {
     if (!modalTarget) return;
@@ -145,6 +165,15 @@ export function AdminApprovalsPage() {
               </Button>
             </>
           )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            leftIcon={<Trash2 className="h-3.5 w-3.5 text-rose-600" />}
+            onClick={() => setDeleteTarget({ mode: 'single', item: row })}
+          >
+            Delete
+          </Button>
         </div>
       ),
     },
@@ -184,18 +213,37 @@ export function AdminApprovalsPage() {
             ))}
           </div>
 
-          <div className="relative w-full sm:w-72">
-            <Search className="pointer-events-none absolute top-3 left-3 h-4 w-4 text-slate-400" />
-            <Input
-              aria-label="Search approval requests"
-              placeholder="Search name, email, or ID..."
-              value={searchInput}
-              onChange={(e) => {
-                setSearchInput(e.target.value);
-                setPage(1);
-              }}
-              className="pl-9"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+              onClick={() =>
+                setDeleteTarget({
+                  mode: 'purge',
+                  status: 'REVIEWED',
+                  title: 'Clear Reviewed Applications',
+                  description:
+                    'Deletes all APPROVED and REJECTED approval application records from the database to save storage.',
+                })
+              }
+            >
+              Clear Reviewed
+            </Button>
+            <div className="relative w-full sm:w-72">
+              <Search className="pointer-events-none absolute top-3 left-3 h-4 w-4 text-slate-400" />
+              <Input
+                aria-label="Search approval requests"
+                placeholder="Search name, email, or ID..."
+                value={searchInput}
+                onChange={(e) => {
+                  setSearchInput(e.target.value);
+                  setPage(1);
+                }}
+                className="pl-9"
+              />
+            </div>
           </div>
         </div>
       </Card>
@@ -263,6 +311,50 @@ export function AdminApprovalsPage() {
           onClose={() => setModalTarget(null)}
           onConfirm={handleConfirm}
         />
+      )}
+
+      {deleteTarget && (
+        <Modal
+          isOpen
+          onClose={() => {
+            if (!deleteApprovalMutation.isPending && !purgeApprovalsMutation.isPending) {
+              setDeleteTarget(null);
+            }
+          }}
+          title={
+            deleteTarget.mode === 'single' ? 'Delete Approval Application' : deleteTarget.title
+          }
+          description={
+            deleteTarget.mode === 'single'
+              ? `Permanently delete the ${deleteTarget.item.approvalStatus} approval record for ${deleteTarget.item.fullName} (${deleteTarget.item.email})?`
+              : deleteTarget.description
+          }
+          footer={
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={deleteApprovalMutation.isPending || purgeApprovalsMutation.isPending}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                isLoading={deleteApprovalMutation.isPending || purgeApprovalsMutation.isPending}
+                onClick={() => void handleConfirmDelete()}
+              >
+                Confirm Delete
+              </Button>
+            </>
+          }
+        >
+          <p className="text-sm text-slate-600">
+            Removing completed approval records reduces database storage while preserving the user
+            account status.
+          </p>
+        </Modal>
       )}
     </div>
   );

@@ -1,3 +1,4 @@
+import { env } from '../config/env';
 import {
   defaultBrevoSender,
   type BrevoEmailCategory,
@@ -11,22 +12,33 @@ import {
   type RenderedEmailTemplate,
 } from '../integrations/brevo/brevoTemplates';
 import {
+  defaultFirebaseAuthProvider,
+  type FirebaseAuthProvider,
+} from '../integrations/firebase/firebaseAdminClient';
+import {
   defaultAdminRepository,
   type AdminApprovalItem,
   type AdminAuditLogItem,
   type AdminDashboardStats,
   type AdminRepository,
+  type AdminScheduledMessageItem,
   type AdminTransitionResult,
   type AdminUserDetails,
   type AdminUserListItem,
+  type AuditLoggingSetting,
 } from '../repositories/admin.repository';
 import type { PaginatedResult } from '../repositories/base.repository';
 import type { AuthenticatedActor } from '../types/api';
 import { ADMIN_ROLES } from '../types/roles';
-import { ConflictError, ForbiddenError, NotFoundError } from '../utils/appError';
+import { AppError, ConflictError, ForbiddenError, NotFoundError } from '../utils/appError';
 import { logger } from '../utils/logger';
 import type {
+  AdminMessagesQuery,
   ApproveRegistrationInput,
+  AuditLoggingToggleInput,
+  DeleteAdminMessagesQuery,
+  DeleteApprovalsQuery,
+  DeleteAuditLogsQuery,
   ListApprovalsQuery,
   ListAuditLogsQuery,
   ListUsersQuery,
@@ -37,8 +49,10 @@ import type {
 import type { LoginInput } from '../validators/auth.validator';
 import {
   defaultAuthService,
+  type AdminLoginOtpChallengeOutcome,
   type AuthService,
   type LoginOutcome,
+  type LoginStepOutcome,
   type RequestMetaContext,
 } from './auth.service';
 
@@ -64,22 +78,52 @@ export class AdminService {
   private readonly repository: AdminRepository;
   private readonly emailSender: BrevoEmailSender;
   private readonly authService: AuthService;
+  private readonly firebaseAuth: FirebaseAuthProvider;
 
   constructor(deps?: {
     repository?: AdminRepository;
     emailSender?: BrevoEmailSender;
     authService?: AuthService;
+    firebaseAuth?: FirebaseAuthProvider;
   }) {
     this.repository = deps?.repository ?? defaultAdminRepository;
     this.emailSender = deps?.emailSender ?? defaultBrevoSender;
     this.authService = deps?.authService ?? defaultAuthService;
+    this.firebaseAuth = deps?.firebaseAuth ?? defaultFirebaseAuthProvider;
   }
 
-  async adminLogin(input: LoginInput, meta: RequestMetaContext = {}): Promise<LoginOutcome> {
+  async adminLogin(input: LoginInput, meta: RequestMetaContext = {}): Promise<LoginStepOutcome> {
     return this.authService.login(input, meta, {
       allowedRoles: ADMIN_ROLES,
       auditActionOverride: 'ADMIN_LOGIN_SUCCEEDED',
     });
+  }
+
+  async adminGoogleLogin(
+    input: { firebaseIdToken: string; rememberMe?: boolean },
+    meta: RequestMetaContext = {},
+  ): Promise<({ authenticated: true } & LoginOutcome) | AdminLoginOtpChallengeOutcome> {
+    const outcome = await this.authService.authenticateWithGoogle(input, meta, {
+      allowedRoles: ADMIN_ROLES,
+    });
+    if ('pendingApproval' in outcome) {
+      throw new ForbiddenError('Administrator privileges are required to access this portal.');
+    }
+    return outcome;
+  }
+
+  async verifyAdminLoginOtp(
+    input: { challengeToken: string; otp: string },
+    meta: RequestMetaContext = {},
+  ): Promise<LoginOutcome> {
+    return this.authService.verifyAdminLoginOtp(input, meta);
+  }
+
+  async resendAdminLoginOtp(
+    input: { challengeToken: string },
+    meta: RequestMetaContext = {},
+  ): Promise<AdminLoginOtpChallengeOutcome> {
+    return this.authService.resendAdminLoginOtp(input, meta);
   }
 
   async getDashboardStats(): Promise<AdminDashboardStats> {
@@ -132,7 +176,12 @@ export class AdminService {
       params.actor,
       'USER_APPROVAL_FAILED',
     );
-    const template = buildAccountApprovedEmail({ fullName: committed.targetUser.fullName });
+    const primaryFrontendUrl = env.FRONTEND_URL.split(',')[0] ?? 'http://localhost:5173';
+    const loginUrl = `${primaryFrontendUrl.replace(/\/$/, '')}/login`;
+    const template = buildAccountApprovedEmail({
+      fullName: committed.targetUser.fullName,
+      loginUrl,
+    });
     const emailNotification = await this.sendNotificationSafely({
       userId: committed.targetUser.id,
       email: committed.targetUser.email,
@@ -231,6 +280,19 @@ export class AdminService {
       'USER_SUSPENSION_FAILED',
       params.targetUserId,
     );
+
+    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+      try {
+        await this.firebaseAuth.updateUser(committed.targetUser.firebaseUid, { disabled: true });
+        await this.firebaseAuth.revokeRefreshTokens(committed.targetUser.firebaseUid);
+      } catch (error) {
+        logger.warn('Failed suspending Firebase auth user after DB suspension', {
+          userId: committed.targetUser.id,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+      }
+    }
+
     const template = buildAccountSuspendedEmail({
       fullName: committed.targetUser.fullName,
       reason: params.input.reason,
@@ -246,7 +308,7 @@ export class AdminService {
     return {
       user: committed.targetUser,
       emailNotification,
-      message: 'User account suspended and active sessions revoked.',
+      message: 'User account blocked, active sessions revoked, and pending dispatches cancelled.',
     };
   }
 
@@ -271,6 +333,18 @@ export class AdminService {
       'USER_REACTIVATION_FAILED',
       params.targetUserId,
     );
+
+    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+      try {
+        await this.firebaseAuth.updateUser(committed.targetUser.firebaseUid, { disabled: false });
+      } catch (error) {
+        logger.warn('Failed re-enabling Firebase auth user after DB reactivation', {
+          userId: committed.targetUser.id,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+      }
+    }
+
     const template = buildAccountReactivatedEmail({
       fullName: committed.targetUser.fullName,
     });
@@ -296,6 +370,254 @@ export class AdminService {
     return {
       ...result,
       totalPages: Math.max(1, Math.ceil(result.totalCount / result.pageSize)),
+    };
+  }
+
+  async getAuditLoggingSetting(): Promise<AuditLoggingSetting> {
+    if (!this.repository.getAuditLoggingSetting) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'AUDIT_SETTINGS_UNSUPPORTED',
+        message: 'Audit logging governance settings are not supported.',
+      });
+    }
+    return this.repository.getAuditLoggingSetting();
+  }
+
+  async setAuditLoggingEnabled(params: {
+    actor: AuthenticatedActor;
+    input: AuditLoggingToggleInput;
+    meta: RequestMetaContext;
+  }): Promise<AuditLoggingSetting> {
+    if (!this.repository.setAuditLoggingEnabled) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'AUDIT_SETTINGS_UNSUPPORTED',
+        message: 'Audit logging governance settings are not supported.',
+      });
+    }
+    return this.repository.setAuditLoggingEnabled({
+      enabled: params.input.enabled,
+      adminUserId: params.actor.userId,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+  }
+
+  async deleteAuditLog(params: {
+    logId: string;
+    actor: AuthenticatedActor;
+  }): Promise<{ deletedLogId: string; message: string }> {
+    if (!this.repository.deleteAuditLogById) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'AUDIT_DELETE_UNSUPPORTED',
+        message: 'Audit log deletion is not supported.',
+      });
+    }
+    const deleted = await this.repository.deleteAuditLogById({
+      logId: params.logId,
+      adminUserId: params.actor.userId,
+    });
+    if (!deleted) {
+      throw new NotFoundError('Audit log entry not found.');
+    }
+    return {
+      deletedLogId: params.logId,
+      message: 'Audit log entry removed from database.',
+    };
+  }
+
+  async purgeAuditLogs(params: {
+    query: DeleteAuditLogsQuery;
+    actor: AuthenticatedActor;
+  }): Promise<{ deletedCount: number; message: string }> {
+    if (!this.repository.purgeAuditLogs) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'AUDIT_DELETE_UNSUPPORTED',
+        message: 'Audit log purging is not supported.',
+      });
+    }
+    const result = await this.repository.purgeAuditLogs({
+      action: params.query.action,
+      olderThanDays: params.query.olderThanDays,
+      adminUserId: params.actor.userId,
+    });
+    return {
+      deletedCount: result.deletedCount,
+      message: `Deleted ${result.deletedCount} audit log record(s) from database.`,
+    };
+  }
+
+  async deleteApproval(params: {
+    approvalId: string;
+    actor: AuthenticatedActor;
+    meta: RequestMetaContext;
+  }): Promise<{ deletedApprovalId: string; message: string }> {
+    if (!this.repository.deleteApprovalById) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'APPROVAL_DELETE_UNSUPPORTED',
+        message: 'Approval deletion is not supported.',
+      });
+    }
+    const deleted = await this.repository.deleteApprovalById({
+      approvalId: params.approvalId,
+      adminUserId: params.actor.userId,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    if (!deleted) {
+      throw new NotFoundError('Approval request not found.');
+    }
+    return {
+      deletedApprovalId: params.approvalId,
+      message: 'Approval application record permanently deleted from database.',
+    };
+  }
+
+  async purgeApprovals(params: {
+    query: DeleteApprovalsQuery;
+    actor: AuthenticatedActor;
+    meta: RequestMetaContext;
+  }): Promise<{ deletedCount: number; message: string }> {
+    if (!this.repository.purgeApprovals) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'APPROVAL_DELETE_UNSUPPORTED',
+        message: 'Bulk approval deletion is not supported.',
+      });
+    }
+    const result = await this.repository.purgeApprovals({
+      status: params.query.status,
+      adminUserId: params.actor.userId,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    return {
+      deletedCount: result.deletedCount,
+      message: `Deleted ${result.deletedCount} approval application(s) from database.`,
+    };
+  }
+
+  async deleteUser(params: {
+    targetUserId: string;
+    actor: AuthenticatedActor;
+    meta: RequestMetaContext;
+  }): Promise<{ deletedUserId: string; message: string }> {
+    if (!this.repository.deleteUserPermanently) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'USER_DELETE_UNSUPPORTED',
+        message: 'User data deletion is not supported.',
+      });
+    }
+    const result = await this.repository.deleteUserPermanently({
+      targetUserId: params.targetUserId,
+      adminUserId: params.actor.userId,
+      adminRole: params.actor.role,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+
+    const committed = await this.assertTransitionResult(
+      result,
+      params.actor,
+      'USER_PURGE_FAILED',
+      params.targetUserId,
+    );
+
+    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+      try {
+        await this.firebaseAuth.deleteUser(committed.targetUser.firebaseUid);
+      } catch (error) {
+        logger.warn('Failed deleting Firebase auth user after DB user purge', {
+          userId: committed.targetUser.id,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+      }
+    }
+
+    return {
+      deletedUserId: committed.targetUser.id,
+      message: 'User account and associated data permanently deleted from the database.',
+    };
+  }
+
+  async listAllScheduledMessages(
+    query: AdminMessagesQuery,
+  ): Promise<PaginatedResult<AdminScheduledMessageItem> & { totalPages: number }> {
+    if (!this.repository.listAllScheduledMessages) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_MESSAGES_UNSUPPORTED',
+        message: 'Administrator message storage explorer is not supported.',
+      });
+    }
+    const result = await this.repository.listAllScheduledMessages(query);
+    return {
+      ...result,
+      totalPages: Math.max(1, Math.ceil(result.totalCount / result.pageSize)),
+    };
+  }
+
+  async deleteScheduledMessage(params: {
+    messageId: string;
+    actor: AuthenticatedActor;
+    meta: RequestMetaContext;
+  }): Promise<{ deletedMessageId: string; message: string }> {
+    if (!this.repository.deleteScheduledMessageById) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_MESSAGES_UNSUPPORTED',
+        message: 'Scheduled message deletion is not supported.',
+      });
+    }
+    const deleted = await this.repository.deleteScheduledMessageById({
+      messageId: params.messageId,
+      adminUserId: params.actor.userId,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    if (!deleted) {
+      throw new NotFoundError('Scheduled message record not found.');
+    }
+    return {
+      deletedMessageId: params.messageId,
+      message: 'Scheduled message permanently deleted from database.',
+    };
+  }
+
+  async purgeScheduledMessages(params: {
+    query: DeleteAdminMessagesQuery;
+    actor: AuthenticatedActor;
+    meta: RequestMetaContext;
+  }): Promise<{ deletedCount: number; message: string }> {
+    if (!this.repository.purgeScheduledMessages) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_MESSAGES_UNSUPPORTED',
+        message: 'Bulk scheduled message deletion is not supported.',
+      });
+    }
+    const result = await this.repository.purgeScheduledMessages({
+      status: params.query.status,
+      userId: params.query.userId,
+      olderThanDays: params.query.olderThanDays,
+      adminUserId: params.actor.userId,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    return {
+      deletedCount: result.deletedCount,
+      message: `Deleted ${result.deletedCount} scheduled message(s) from database.`,
     };
   }
 

@@ -12,8 +12,8 @@ import {
   verifyMigrationObjectsInTx,
 } from '../src/scripts/runMigrations';
 
-describe('database migration runner (0001-0010)', () => {
-  it('discovers and validates all ten sequential migration files including Prompt 07A, 08, 09, and 10 without destructive or n8n DDL', () => {
+describe('database migration runner (0001-0011)', () => {
+  it('discovers and validates all eleven sequential migration files including Prompt 07A, 08, 09, 10, and 11 without destructive or n8n DDL', () => {
     const files = discoverMigrationFiles();
     expect(files.map((f) => f.version)).toEqual([
       '0001',
@@ -26,6 +26,7 @@ describe('database migration runner (0001-0010)', () => {
       '0008',
       '0009',
       '0010',
+      '0011',
     ]);
     expect(() => validateMigrationFilesSafety(files)).not.toThrow();
 
@@ -38,11 +39,16 @@ describe('database migration runner (0001-0010)', () => {
     const migration0010 = files.find((f) => f.version === '0010')!;
     expect(migration0010.sql).toContain('CREATE TABLE IF NOT EXISTS email_change_otps');
     expect(migration0010.sql).toContain('FORCE ROW LEVEL SECURITY');
+
+    const migration0011 = files.find((f) => f.version === '0011')!;
+    expect(migration0011.sql).toContain('CREATE TABLE IF NOT EXISTS admin_login_otps');
+    expect(migration0011.sql).toContain('CREATE TABLE IF NOT EXISTS platform_settings');
+    expect(migration0011.sql).toContain('FORCE ROW LEVEL SECURITY');
   });
 
-  it('verifies migration 0009 and 0010 database objects in transaction', async () => {
+  it('verifies migration 0009, 0010, and 0011 database objects in transaction', async () => {
     const mockClient = {
-      query: vi.fn(async (sql: string) => {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
         if (sql.includes("c.relname = 'email_change_otps'")) {
           return {
             rows: [
@@ -53,6 +59,17 @@ describe('database migration runner (0001-0010)', () => {
               },
             ],
             rowCount: 1,
+          } as unknown as QueryResult;
+        }
+        if (sql.includes('c.relname = ANY($1::text[])')) {
+          const requested = (params?.[0] as string[]) ?? [];
+          return {
+            rows: requested.map((tablename) => ({
+              tablename,
+              relrowsecurity: true,
+              relforcerowsecurity: true,
+            })),
+            rowCount: requested.length,
           } as unknown as QueryResult;
         }
         if (sql.includes('FROM pg_class c')) {
@@ -90,6 +107,14 @@ describe('database migration runner (0001-0010)', () => {
       'col:email_change_otps.new_email',
       'index:idx_email_change_otps_user_active',
       'policy:email_change_otps_deny_client',
+    ]);
+
+    const verified0011 = await verifyMigrationObjectsInTx(mockClient, '0011');
+    expect(verified0011).toEqual([
+      'table:admin_login_otps',
+      'table:platform_settings',
+      'index:idx_admin_login_otps_user_active',
+      'trigger:trg_admin_audit_logs_skip_when_blocked',
     ]);
   });
 

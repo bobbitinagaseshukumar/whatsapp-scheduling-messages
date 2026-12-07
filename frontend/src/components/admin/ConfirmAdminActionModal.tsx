@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Button, Modal } from '../common';
 import { adminInternalNoteSchema, adminReasonSchema } from '../../schemas/adminSchemas';
 
-export type AdminActionMode = 'approve' | 'reject' | 'suspend' | 'reactivate';
+export type AdminActionMode = 'approve' | 'reject' | 'suspend' | 'reactivate' | 'delete_user';
 
 const ACTION_COPY: Record<
   AdminActionMode,
@@ -35,20 +35,28 @@ const ACTION_COPY: Record<
     reasonPlaceholder: 'Explain why this registration could not be approved...',
   },
   suspend: {
-    title: 'Suspend Approved Account',
+    title: 'Suspend / Block Approved Account',
     description:
-      'Suspending this account immediately blocks login and revokes all active sessions.',
+      'Suspending this account immediately blocks login, stops message sending, cancels queued dispatches, and revokes all active sessions.',
     confirmLabel: 'Confirm Suspension',
     buttonVariant: 'danger',
     requireReason: true,
     reasonLabel: 'Suspension reason (required)',
-    reasonPlaceholder: 'Specify why this account is being suspended...',
+    reasonPlaceholder: 'Specify why this account is being suspended or blocked...',
   },
   reactivate: {
     title: 'Reactivate Suspended Account',
     description: 'Restores an eligible previously approved account back to APPROVED status.',
     confirmLabel: 'Confirm Reactivation',
     buttonVariant: 'primary',
+    requireReason: false,
+  },
+  delete_user: {
+    title: 'Permanently Delete User Data',
+    description:
+      'Permanently deletes this blocked/unapproved account and all its scheduled messages, contacts, delivery logs, and approvals from the database. This action cannot be undone.',
+    confirmLabel: 'Delete Permanently',
+    buttonVariant: 'danger',
     requireReason: false,
   },
 };

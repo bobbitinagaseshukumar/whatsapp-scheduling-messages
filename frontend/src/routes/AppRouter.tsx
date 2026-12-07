@@ -20,6 +20,7 @@ import {
   AdminAuditLogsPage,
   AdminDashboardPage,
   AdminLoginPage,
+  AdminMessagesPage,
   AdminSettingsPage,
   AdminUserDetailPage,
   AdminUsersPage,
@@ -133,6 +134,7 @@ export function AppRouter() {
           <Route path={ADMIN_ROUTES.USERS} element={<AdminUsersPage />} />
           <Route path={ADMIN_ROUTES.USER_DETAIL_PATTERN} element={<AdminUserDetailPage />} />
           <Route path={ADMIN_ROUTES.AUDIT_LOGS} element={<AdminAuditLogsPage />} />
+          <Route path={ADMIN_ROUTES.MESSAGES} element={<AdminMessagesPage />} />
           <Route
             path={ADMIN_ROUTES.ACTIVITY}
             element={<Navigate to={ADMIN_ROUTES.AUDIT_LOGS} replace />}

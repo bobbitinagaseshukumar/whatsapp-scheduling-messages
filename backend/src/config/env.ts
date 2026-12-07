@@ -91,6 +91,7 @@ export const envSchema = z
       'FIREBASE_CLIENT_EMAIL must be a valid service-account email when provided',
     ),
     FIREBASE_PRIVATE_KEY: optionalNonEmptyString,
+    FIREBASE_SERVICE_ACCOUNT_JSON: optionalNonEmptyString,
     FIREBASE_WEB_API_KEY: optionalNonEmptyString,
 
     // Security & Cryptography
@@ -122,6 +123,10 @@ export const envSchema = z
     BREVO_API_KEY: optionalNonEmptyString,
     BREVO_SENDER_EMAIL: optionalNonEmptyString,
     BREVO_SENDER_NAME: z.string().trim().min(1).default('WhatsApp Scheduler'),
+    ADMIN_NOTIFICATION_EMAIL: optionalNonEmptyString.refine(
+      (value) => !value || z.string().email().safeParse(value).success,
+      'ADMIN_NOTIFICATION_EMAIL must be a valid email address when provided',
+    ),
     SUPPORT_CONTACT_EMAIL: optionalNonEmptyString.refine(
       (value) => !value || z.string().email().safeParse(value).success,
       'SUPPORT_CONTACT_EMAIL must be a valid email address when provided',
@@ -219,8 +224,57 @@ export const envSchema = z
 
 export type EnvConfig = z.infer<typeof envSchema>;
 
+function parseFirebaseServiceAccountJson(
+  rawJson: string | undefined,
+): { projectId?: string; clientEmail?: string; privateKey?: string } | null {
+  if (!rawJson) return null;
+  const trimmed = rawJson.trim();
+  if (!trimmed) return null;
+
+  const candidates = [trimmed];
+  if (!trimmed.startsWith('{')) {
+    try {
+      candidates.push(Buffer.from(trimmed, 'base64').toString('utf8'));
+    } catch {
+      // Ignore base64 decode errors
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as {
+        project_id?: unknown;
+        client_email?: unknown;
+        private_key?: unknown;
+      };
+      if (parsed && typeof parsed === 'object') {
+        return {
+          projectId: typeof parsed.project_id === 'string' ? parsed.project_id.trim() : undefined,
+          clientEmail:
+            typeof parsed.client_email === 'string' ? parsed.client_email.trim() : undefined,
+          privateKey:
+            typeof parsed.private_key === 'string' ? parsed.private_key.trim() : undefined,
+        };
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
 export function parseEnv(rawEnv: NodeJS.ProcessEnv): EnvConfig {
-  return envSchema.parse(rawEnv);
+  const serviceAccount = parseFirebaseServiceAccountJson(rawEnv.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (!serviceAccount) {
+    return envSchema.parse(rawEnv);
+  }
+
+  return envSchema.parse({
+    ...rawEnv,
+    FIREBASE_PROJECT_ID: rawEnv.FIREBASE_PROJECT_ID || serviceAccount.projectId,
+    FIREBASE_CLIENT_EMAIL: rawEnv.FIREBASE_CLIENT_EMAIL || serviceAccount.clientEmail,
+    FIREBASE_PRIVATE_KEY: rawEnv.FIREBASE_PRIVATE_KEY || serviceAccount.privateKey,
+  });
 }
 
 export const env: EnvConfig = parseEnv(process.env);
@@ -245,7 +299,7 @@ export function getNormalizedFirebasePrivateKey(config: EnvConfig = env): string
   ) {
     normalized = normalized.slice(1, -1);
   }
-  return normalized.replace(/\\n/g, '\n');
+  return normalized.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n');
 }
 
 export type IntegrationReadiness = 'configured' | 'not_configured';

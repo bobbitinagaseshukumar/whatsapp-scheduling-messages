@@ -8,6 +8,7 @@ import {
   AuthAccountStateError,
   defaultAuthService,
   type AuthService,
+  type LoginStepOutcome,
 } from '../services/auth.service';
 import type { ApiSuccessResponse } from '../types/api';
 import { UnauthorizedError } from '../utils/appError';
@@ -28,6 +29,34 @@ import type {
  * and /me seamlessly, let's make AuthService.login use derivedCsrf = hashCsrfToken(`${session.id}:${tokenHash}`)
  * OR store the hash of `derivedCsrf`! Let's check AuthService!
  */
+function sendLoginStepResponse(res: Response, outcome: LoginStepOutcome): void {
+  if (!outcome.authenticated) {
+    res.clearCookie(SESSION_COOKIE_NAME, getBaseCookieOptions());
+    res.status(200).json({
+      success: true,
+      data: outcome,
+    });
+    return;
+  }
+
+  const maxAge = Math.max(0, outcome.sessionExpiresAt.getTime() - Date.now());
+  res.cookie(SESSION_COOKIE_NAME, outcome.sessionToken, {
+    ...getBaseCookieOptions(),
+    maxAge,
+  });
+  res.clearCookie(AUTH_CONTEXT_COOKIE_NAME, getBaseCookieOptions());
+
+  res.status(200).json({
+    success: true,
+    data: {
+      authenticated: true,
+      user: outcome.user,
+      csrfToken: outcome.csrfToken,
+      ...(outcome.migratedToFirebase ? { migratedToFirebase: true } : {}),
+    },
+  });
+}
+
 export function createAuthController(authService: AuthService = defaultAuthService) {
   return {
     register: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -112,22 +141,7 @@ export function createAuthController(authService: AuthService = defaultAuthServi
           getRequestMeta(req),
         );
 
-        const maxAge = Math.max(0, outcome.sessionExpiresAt.getTime() - Date.now());
-        res.cookie(SESSION_COOKIE_NAME, outcome.sessionToken, {
-          ...getBaseCookieOptions(),
-          maxAge,
-        });
-        res.clearCookie(AUTH_CONTEXT_COOKIE_NAME, getBaseCookieOptions());
-
-        res.status(200).json({
-          success: true,
-          data: {
-            authenticated: true,
-            user: outcome.user,
-            csrfToken: outcome.csrfToken,
-            ...(outcome.migratedToFirebase ? { migratedToFirebase: true } : {}),
-          },
-        });
+        sendLoginStepResponse(res, outcome);
       } catch (error) {
         if (error instanceof AuthAccountStateError && error.statusContextToken) {
           res.cookie(AUTH_CONTEXT_COOKIE_NAME, error.statusContextToken, {
@@ -150,22 +164,7 @@ export function createAuthController(authService: AuthService = defaultAuthServi
           getRequestMeta(req),
         );
 
-        const maxAge = Math.max(0, outcome.sessionExpiresAt.getTime() - Date.now());
-        res.cookie(SESSION_COOKIE_NAME, outcome.sessionToken, {
-          ...getBaseCookieOptions(),
-          maxAge,
-        });
-        res.clearCookie(AUTH_CONTEXT_COOKIE_NAME, getBaseCookieOptions());
-
-        res.status(200).json({
-          success: true,
-          data: {
-            authenticated: true,
-            user: outcome.user,
-            csrfToken: outcome.csrfToken,
-            ...(outcome.migratedToFirebase ? { migratedToFirebase: true } : {}),
-          },
-        });
+        sendLoginStepResponse(res, outcome);
       } catch (error) {
         if (error instanceof AuthAccountStateError && error.statusContextToken) {
           res.cookie(AUTH_CONTEXT_COOKIE_NAME, error.statusContextToken, {
@@ -189,21 +188,12 @@ export function createAuthController(authService: AuthService = defaultAuthServi
         );
 
         if (outcome.authenticated) {
-          const maxAge = Math.max(0, outcome.sessionExpiresAt.getTime() - Date.now());
-          res.cookie(SESSION_COOKIE_NAME, outcome.sessionToken, {
-            ...getBaseCookieOptions(),
-            maxAge,
-          });
-          res.clearCookie(AUTH_CONTEXT_COOKIE_NAME, getBaseCookieOptions());
+          sendLoginStepResponse(res, outcome);
+          return;
+        }
 
-          res.status(200).json({
-            success: true,
-            data: {
-              authenticated: true,
-              user: outcome.user,
-              csrfToken: outcome.csrfToken,
-            },
-          });
+        if ('otpRequired' in outcome) {
+          sendLoginStepResponse(res, outcome);
           return;
         }
 

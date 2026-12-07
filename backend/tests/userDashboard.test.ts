@@ -9,6 +9,7 @@ import type {
 } from '../src/integrations/brevo/brevoClient';
 import type { AdminAuditLogItem } from '../src/repositories/admin.repository';
 import type {
+  AdminLoginOtpRecord,
   AuthProviderType,
   AuditLogInput,
   AuthRepository,
@@ -46,6 +47,7 @@ import type {
   FirebaseDecodedIdToken,
   FirebaseUserRecordSummary,
 } from '../src/integrations/firebase/firebaseAdminClient';
+import { AdminService } from '../src/services/admin.service';
 import { AuthService } from '../src/services/auth.service';
 import { UserDashboardService } from '../src/services/userDashboard.service';
 import { ACCOUNT_STATUSES, type AccountStatus } from '../src/types/accountStatus';
@@ -73,6 +75,7 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
   public resetOtps: PasswordResetOtpRecord[] = [];
   public passwordChangeOtps: PasswordChangeOtpRecord[] = [];
   public emailChangeOtps: EmailChangeOtpRecord[] = [];
+  public adminLoginOtps: AdminLoginOtpRecord[] = [];
 
   async findActiveUserByEmail(email: string): Promise<AuthUserRecord | null> {
     return (
@@ -763,6 +766,75 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
   async recordEmailDelivery(input: EmailDeliveryLogInput): Promise<void> {
     this.emailLogs.push(input);
   }
+
+  async getLatestAdminLoginOtp(userId: string): Promise<AdminLoginOtpRecord | null> {
+    const list = this.adminLoginOtps.filter((item) => item.userId === userId);
+    return list[list.length - 1] ?? null;
+  }
+
+  async countRecentAdminLoginOtps(userId: string, since: Date): Promise<number> {
+    return this.adminLoginOtps.filter(
+      (item) => item.userId === userId && item.createdAt >= since && !item.invalidatedAt,
+    ).length;
+  }
+
+  async issueAdminLoginOtp(params: {
+    userId: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+  }): Promise<string> {
+    for (const otp of this.adminLoginOtps) {
+      if (otp.userId === params.userId && !otp.consumedAt && !otp.invalidatedAt) {
+        otp.invalidatedAt = new Date();
+      }
+    }
+    const id = crypto.randomUUID();
+    this.adminLoginOtps.push({
+      id,
+      userId: params.userId,
+      otpHash: params.otpHash,
+      attempts: 0,
+      maxAttempts: params.maxAttempts,
+      expiresAt: params.expiresAt,
+      consumedAt: null,
+      invalidatedAt: null,
+      createdAt: new Date(),
+    });
+    return id;
+  }
+
+  async invalidateAdminLoginOtpById(otpId: string): Promise<void> {
+    const otp = this.adminLoginOtps.find((item) => item.id === otpId);
+    if (otp && !otp.consumedAt && !otp.invalidatedAt) {
+      otp.invalidatedAt = new Date();
+    }
+  }
+
+  async verifyAdminLoginOtpAndConsume(params: {
+    userId: string;
+    challengeId: string;
+    verifyHash: (expectedHash: string) => boolean;
+  }): Promise<OtpVerificationConsumeOutcome> {
+    const otp = this.adminLoginOtps.find(
+      (item) =>
+        item.id === params.challengeId &&
+        item.userId === params.userId &&
+        !item.consumedAt &&
+        !item.invalidatedAt,
+    );
+    if (!otp) return { status: 'NOT_FOUND' };
+    if (otp.attempts >= otp.maxAttempts) return { status: 'TOO_MANY_ATTEMPTS' };
+    if (otp.expiresAt.getTime() <= Date.now()) return { status: 'EXPIRED' };
+    if (!params.verifyHash(otp.otpHash)) {
+      otp.attempts += 1;
+      if (otp.attempts >= otp.maxAttempts) otp.invalidatedAt = new Date();
+      return { status: otp.attempts >= otp.maxAttempts ? 'TOO_MANY_ATTEMPTS' : 'INVALID_CODE' };
+    }
+    otp.consumedAt = new Date();
+    const user = await this.findActiveUserById(params.userId);
+    return { status: 'VERIFIED', user: user ?? undefined };
+  }
 }
 
 class SpyBrevoSender implements BrevoEmailSender {
@@ -819,6 +891,7 @@ async function loginAs(
   email: string,
   password: string,
   userAgent = 'VitestAgent/1.0',
+  brevo?: SpyBrevoSender,
 ) {
   const agent = request.agent(app);
   const res = await agent
@@ -827,6 +900,30 @@ async function loginAs(
     .send({ email, password });
 
   expect(res.status).toBe(200);
+  if (res.body.data?.otpRequired) {
+    const otpMail = [...(brevo?.sentEmails ?? [])]
+      .reverse()
+      .find(
+        (m) => m.category === 'ADMIN_LOGIN_OTP' && m.toEmail.toLowerCase() === email.toLowerCase(),
+      );
+    const otp = otpMail?.textContent.match(/\b(\d{6})\b/)?.[1];
+    expect(otp).toBeTruthy();
+
+    const verifyRes = await agent
+      .post('/api/v1/admin/auth/verify-login-otp')
+      .set('User-Agent', userAgent)
+      .send({
+        challengeToken: res.body.data.challengeToken,
+        otp,
+      });
+    expect(verifyRes.status).toBe(200);
+    return {
+      agent,
+      csrfToken: verifyRes.body.data.csrfToken as string,
+      userId: verifyRes.body.data.user.id as string,
+    };
+  }
+
   return {
     agent,
     csrfToken: res.body.data.csrfToken as string,
@@ -1010,7 +1107,12 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
       firebaseAuth: mockFirebaseAuth,
     });
     const userDashboardService = new UserDashboardService(store, brevo, mockFirebaseAuth);
-    const app = createApp({ authService, userDashboardService });
+    const adminService = new AdminService({
+      authService,
+      emailSender: brevo,
+      firebaseAuth: mockFirebaseAuth,
+    });
+    const app = createApp({ authService, userDashboardService, adminService });
 
     const alice = await seedUser(store, {
       email: 'alice@example.com',
@@ -1315,7 +1417,12 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
       firebaseAuth: mockFirebaseAuth,
     });
     const userDashboardService = new UserDashboardService(store, brevo, mockFirebaseAuth);
-    const app = createApp({ authService, userDashboardService });
+    const adminService = new AdminService({
+      authService,
+      emailSender: brevo,
+      firebaseAuth: mockFirebaseAuth,
+    });
+    const app = createApp({ authService, userDashboardService, adminService });
 
     const admin = await seedUser(store, {
       email: 'admin-old@example.com',
@@ -1332,8 +1439,20 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
       status: ACCOUNT_STATUSES.APPROVED,
     });
 
-    const sessionOne = await loginAs(app, 'admin-old@example.com', 'AdminPass!123', 'Session-1');
-    const sessionTwo = await loginAs(app, 'admin-old@example.com', 'AdminPass!123', 'Session-2');
+    const sessionOne = await loginAs(
+      app,
+      'admin-old@example.com',
+      'AdminPass!123',
+      'Session-1',
+      brevo,
+    );
+    const sessionTwo = await loginAs(
+      app,
+      'admin-old@example.com',
+      'AdminPass!123',
+      'Session-2',
+      brevo,
+    );
 
     // Same email and taken email are rejected cleanly
     const sameEmail = await sessionTwo.agent

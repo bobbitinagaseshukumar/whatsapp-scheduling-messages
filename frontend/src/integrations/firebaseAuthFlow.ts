@@ -1,8 +1,14 @@
 import type { NavigateFunction } from 'react-router-dom';
 import { ApiClientError } from '../api/client';
-import { AUTH_ROUTES } from '../constants/routes';
+import { ADMIN_ROUTES, AUTH_ROUTES } from '../constants/routes';
 import { authService, maskEmailDisplay } from '../services/authService';
-import type { AuthUser, GoogleAuthResponse, LoginPayload, LoginResponse } from '../types/auth';
+import type {
+  AdminLoginOtpChallengeResponse,
+  AuthUser,
+  GoogleAuthResponse,
+  LoginPayload,
+  LoginResponse,
+} from '../types/auth';
 import {
   firebaseClient,
   mapFirebaseClientErrorMessage,
@@ -45,7 +51,7 @@ export async function authenticateWithFirebaseAndBackend(params: {
       rememberMe: params.rememberMe,
     });
 
-    if (fallbackResponse.migratedToFirebase) {
+    if ('migratedToFirebase' in fallbackResponse && fallbackResponse.migratedToFirebase) {
       await firebaseClient
         .signInWithEmailPassword({
           email: params.email,
@@ -122,11 +128,16 @@ export function navigateForAccountStateError(
 }
 
 /**
- * Shared Firebase Google Sign-In flow for `/login` and `/register`.
+ * Shared Firebase Google Sign-In flow for `/login`, `/register`, and `/admin/login`.
  */
 export async function signInWithGoogleAndBackend(params: {
   rememberMe?: boolean;
+  backendGoogleAuth?: (payload: {
+    firebaseIdToken: string;
+    rememberMe?: boolean;
+  }) => Promise<GoogleAuthResponse>;
   onAuthenticated: (user: AuthUser, csrfToken: string) => void;
+  onAdminOtpRequired?: (challenge: AdminLoginOtpChallengeResponse) => void;
   navigate: NavigateFunction;
   resolveAuthenticatedDestination: (user: AuthUser) => string;
 }): Promise<void> {
@@ -145,7 +156,8 @@ export async function signInWithGoogleAndBackend(params: {
 
   let response: GoogleAuthResponse;
   try {
-    response = await authService.googleAuth({
+    const submitGoogle = params.backendGoogleAuth ?? authService.googleAuth;
+    response = await submitGoogle({
       firebaseIdToken: googleAccount.idToken,
       rememberMe: params.rememberMe,
     });
@@ -158,6 +170,15 @@ export async function signInWithGoogleAndBackend(params: {
       return;
     }
     throw error;
+  }
+
+  if ('otpRequired' in response) {
+    if (params.onAdminOtpRequired) {
+      params.onAdminOtpRequired(response);
+    } else {
+      params.navigate(ADMIN_ROUTES.LOGIN, { state: { adminOtpChallenge: response } });
+    }
+    return;
   }
 
   if (response.authenticated) {

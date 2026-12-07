@@ -75,12 +75,17 @@ export interface AuthContextTokenPayload {
   exp: number;
 }
 
-export function signAuthContextToken(userId: string, ttlSeconds = 3600): string {
-  const payload: AuthContextTokenPayload = {
-    userId,
-    purpose: 'STATUS_CONTEXT',
-    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
-  };
+export interface AdminLoginChallengePayload {
+  userId: string;
+  challengeId: string;
+  rememberMe: boolean;
+  authMethod: 'password' | 'firebase' | 'google';
+  migratedToFirebase?: boolean;
+  purpose: 'ADMIN_LOGIN_OTP';
+  exp: number;
+}
+
+function signHmacTokenPayload(payload: object): string {
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const signature = crypto
     .createHmac('sha256', getRuntimeSessionSecret())
@@ -89,7 +94,10 @@ export function signAuthContextToken(userId: string, ttlSeconds = 3600): string 
   return `${encoded}.${signature}`;
 }
 
-export function verifyAuthContextToken(token: string): AuthContextTokenPayload | null {
+function verifyHmacTokenPayload<T extends { purpose?: unknown; exp?: unknown }>(
+  token: string,
+  expectedPurpose: string,
+): T | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
 
@@ -107,23 +115,66 @@ export function verifyAuthContextToken(token: string): AuthContextTokenPayload |
   if (!crypto.timingSafeEqual(expectedBuf, providedBuf)) return null;
 
   try {
-    const parsed = JSON.parse(
-      Buffer.from(encoded, 'base64url').toString('utf8'),
-    ) as AuthContextTokenPayload;
-
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
     if (
-      parsed.purpose !== 'STATUS_CONTEXT' ||
-      typeof parsed.userId !== 'string' ||
+      parsed.purpose !== expectedPurpose ||
       typeof parsed.exp !== 'number' ||
       parsed.exp <= Math.floor(Date.now() / 1000)
     ) {
       return null;
     }
-
     return parsed;
   } catch {
     return null;
   }
+}
+
+export function signAuthContextToken(userId: string, ttlSeconds = 3600): string {
+  const payload: AuthContextTokenPayload = {
+    userId,
+    purpose: 'STATUS_CONTEXT',
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  return signHmacTokenPayload(payload);
+}
+
+export function verifyAuthContextToken(token: string): AuthContextTokenPayload | null {
+  const parsed = verifyHmacTokenPayload<AuthContextTokenPayload>(token, 'STATUS_CONTEXT');
+  if (!parsed || typeof parsed.userId !== 'string') {
+    return null;
+  }
+  return parsed;
+}
+
+export function signAdminLoginChallengeToken(
+  params: {
+    userId: string;
+    challengeId: string;
+    rememberMe: boolean;
+    authMethod: 'password' | 'firebase' | 'google';
+    migratedToFirebase?: boolean;
+  },
+  ttlSeconds = 600,
+): string {
+  const payload: AdminLoginChallengePayload = {
+    ...params,
+    purpose: 'ADMIN_LOGIN_OTP',
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  return signHmacTokenPayload(payload);
+}
+
+export function verifyAdminLoginChallengeToken(token: string): AdminLoginChallengePayload | null {
+  const parsed = verifyHmacTokenPayload<AdminLoginChallengePayload>(token, 'ADMIN_LOGIN_OTP');
+  if (
+    !parsed ||
+    typeof parsed.userId !== 'string' ||
+    typeof parsed.challengeId !== 'string' ||
+    typeof parsed.rememberMe !== 'boolean'
+  ) {
+    return null;
+  }
+  return parsed;
 }
 
 export function maskEmail(email: string): string {

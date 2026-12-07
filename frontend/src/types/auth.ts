@@ -54,12 +54,24 @@ export interface LoginPayload {
   rememberMe?: boolean;
 }
 
-export interface LoginResponse {
+export interface LoginAuthenticatedResponse {
   authenticated: true;
   user: AuthUser;
   csrfToken: string;
   migratedToFirebase?: boolean;
 }
+
+export interface AdminLoginOtpChallengeResponse {
+  authenticated: false;
+  otpRequired: true;
+  challengeToken: string;
+  emailMasked: string;
+  expiresInMinutes: number;
+  cooldownSeconds: number;
+  message: string;
+}
+
+export type LoginResponse = LoginAuthenticatedResponse | AdminLoginOtpChallengeResponse;
 
 export type GoogleAuthResponse =
   | {
@@ -67,6 +79,7 @@ export type GoogleAuthResponse =
       user: AuthUser;
       csrfToken: string;
     }
+  | AdminLoginOtpChallengeResponse
   | {
       authenticated: false;
       pendingApproval: true;

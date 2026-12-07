@@ -101,3 +101,32 @@ export interface AdminActionResponse {
   };
   message: string;
 }
+
+export interface AuditLoggingSetting {
+  enabled: boolean;
+  updatedAt: string | null;
+}
+
+export interface AdminScheduledMessageItem {
+  id: string;
+  userId: string;
+  userFullName: string | null;
+  userEmail: string;
+  userAccountStatus: AccountStatus;
+  recipientName: string;
+  recipientPhoneE164: string;
+  messageType: string;
+  renderedBody: string;
+  templateName: string | null;
+  status: string;
+  scheduledForUtc: string;
+  timezone: string;
+  failureReason: string | null;
+  sentAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminDeleteCountResponse {
+  deletedCount: number;
+  message: string;
+}

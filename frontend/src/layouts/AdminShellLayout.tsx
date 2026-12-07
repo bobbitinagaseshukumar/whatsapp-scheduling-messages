@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquareText,
   Settings,
   Users,
   X,
@@ -77,6 +78,12 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
     match: (path) => path === ADMIN_ROUTES.AUDIT_LOGS || path === ADMIN_ROUTES.ACTIVITY,
   },
   {
+    label: 'Scheduled Messages',
+    to: ADMIN_ROUTES.MESSAGES,
+    icon: <MessageSquareText className="h-4 w-4" />,
+    match: (path) => path === ADMIN_ROUTES.MESSAGES,
+  },
+  {
     label: 'Settings',
     to: ADMIN_ROUTES.SETTINGS,
     icon: <Settings className="h-4 w-4" />,
@@ -101,6 +108,9 @@ function getPageHeaderMeta(pathname: string, search: string): { title: string; c
   }
   if (pathname === ADMIN_ROUTES.AUDIT_LOGS || pathname === ADMIN_ROUTES.ACTIVITY) {
     return { title: 'Audit Logs', crumbs: ['Admin', 'Audit Logs'] };
+  }
+  if (pathname === ADMIN_ROUTES.MESSAGES) {
+    return { title: 'Scheduled Messages', crumbs: ['Admin', 'Scheduled Messages'] };
   }
   if (pathname === ADMIN_ROUTES.SETTINGS) {
     return { title: 'Platform Settings', crumbs: ['Admin', 'Settings'] };

@@ -160,3 +160,184 @@ export function useReactivateUserMutation() {
     onError,
   });
 }
+
+function useNotifyAdminStorageMutation() {
+  const queryClient = useQueryClient();
+  const { showToast } = useToast();
+
+  const onSuccess = async (result: { message: string }) => {
+    await queryClient.invalidateQueries({ queryKey: ['admin'] });
+    showToast({
+      title: result.message,
+      tone: 'success',
+    });
+  };
+
+  const onError = (error: unknown) => {
+    const message =
+      error instanceof ApiClientError ? error.message : 'Unable to complete database cleanup.';
+    showToast({
+      title: 'Action failed',
+      description: message,
+      tone: 'error',
+    });
+  };
+
+  return { onSuccess, onError };
+}
+
+export function useAuditLoggingSetting() {
+  return useQuery({
+    queryKey: ['admin', 'audit-logging-setting'],
+    queryFn: () => adminService.getAuditLoggingSetting(),
+  });
+}
+
+export function useSetAuditLoggingMutation() {
+  const { csrfToken } = useAuth();
+  const queryClient = useQueryClient();
+  const { showToast } = useToast();
+
+  return useMutation({
+    mutationFn: (enabled: boolean) =>
+      adminService.setAuditLoggingEnabled({
+        enabled,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess: async (setting) => {
+      await queryClient.invalidateQueries({ queryKey: ['admin'] });
+      showToast({
+        title: setting.enabled ? 'Audit logging resumed' : 'Audit logging blocked',
+        description: setting.enabled
+          ? 'Security and activity events are being recorded again.'
+          : 'Routine audit log writes are now skipped to conserve database storage.',
+        tone: setting.enabled ? 'success' : 'warning',
+      });
+    },
+    onError: (error) => {
+      showToast({
+        title: 'Failed updating audit setting',
+        description: error instanceof ApiClientError ? error.message : 'Unable to update setting.',
+        tone: 'error',
+      });
+    },
+  });
+}
+
+export function useDeleteAuditLogMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (logId: string) =>
+      adminService.deleteAuditLog({
+        logId,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function usePurgeAuditLogsMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (vars: { action?: string; olderThanDays?: number }) =>
+      adminService.purgeAuditLogs({
+        ...vars,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function useDeleteApprovalMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (approvalId: string) =>
+      adminService.deleteApproval({
+        approvalId,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function usePurgeApprovalsMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL') =>
+      adminService.purgeApprovals({
+        status,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function useDeleteUserMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (userId: string) =>
+      adminService.deleteUser({
+        userId,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function useAdminMessages(params: {
+  status?: string;
+  search?: string;
+  userId?: string;
+  page: number;
+  pageSize: number;
+}) {
+  return useQuery({
+    queryKey: ['admin', 'messages', params],
+    queryFn: () => adminService.listMessages(params),
+  });
+}
+
+export function useDeleteAdminMessageMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (messageId: string) =>
+      adminService.deleteMessage({
+        messageId,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function usePurgeAdminMessagesMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (vars: { status?: string; userId?: string; olderThanDays?: number }) =>
+      adminService.purgeMessages({
+        ...vars,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}

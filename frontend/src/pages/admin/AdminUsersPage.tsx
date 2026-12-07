@@ -1,7 +1,7 @@
-import { Eye, Search } from 'lucide-react';
+import { Eye, Search, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { AccountStatusBadge, PaginationBar } from '../../components/admin';
+import { AccountStatusBadge, ConfirmAdminActionModal, PaginationBar } from '../../components/admin';
 import {
   Badge,
   Button,
@@ -14,7 +14,8 @@ import {
   type TableColumn,
 } from '../../components/common';
 import { ADMIN_ROUTES } from '../../constants/routes';
-import { useAdminUsers } from '../../hooks/useAdmin';
+import { useAdminUsers, useDeleteUserMutation } from '../../hooks/useAdmin';
+import { useAuth } from '../../hooks/useAuth';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import type { AdminUserListItem } from '../../types/admin';
 import type { AccountStatus } from '../../types/common';
@@ -31,10 +32,14 @@ export function AdminUsersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialStatus = (searchParams.get('status') as StatusFilter | null) ?? 'ALL';
 
+  const { user: currentAdmin } = useAuth();
   const [searchInput, setSearchInput] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
+  const [deleteTarget, setDeleteTarget] = useState<AdminUserListItem | null>(null);
+
+  const deleteUserMutation = useDeleteUserMutation();
 
   const usersQuery = useAdminUsers({
     status: initialStatus,
@@ -114,15 +119,34 @@ export function AdminUsersPage() {
     {
       key: 'actions',
       header: 'Actions',
-      render: (row) => (
-        <Link
-          to={ADMIN_ROUTES.userDetail(row.id)}
-          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-navy-900 hover:bg-slate-50"
-        >
-          <Eye className="h-3.5 w-3.5" />
-          <span>View</span>
-        </Link>
-      ),
+      render: (row) => {
+        const canDelete =
+          row.id !== currentAdmin?.id &&
+          row.accountStatus !== 'APPROVED' &&
+          row.role !== 'SUPER_ADMIN';
+        return (
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to={ADMIN_ROUTES.userDetail(row.id)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-navy-900 hover:bg-slate-50"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              <span>View</span>
+            </Link>
+            {canDelete && (
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+                onClick={() => setDeleteTarget(row)}
+              >
+                Delete
+              </Button>
+            )}
+          </div>
+        );
+      },
     },
   ];
 
@@ -229,6 +253,21 @@ export function AdminUsersPage() {
             }}
           />
         </>
+      )}
+
+      {deleteTarget && (
+        <ConfirmAdminActionModal
+          isOpen
+          mode="delete_user"
+          targetName={deleteTarget.fullName}
+          targetEmail={deleteTarget.email}
+          isSubmitting={deleteUserMutation.isPending}
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={async () => {
+            await deleteUserMutation.mutateAsync(deleteTarget.id);
+            setDeleteTarget(null);
+          }}
+        />
       )}
     </div>
   );

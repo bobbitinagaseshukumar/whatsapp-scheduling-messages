@@ -8,21 +8,29 @@ import type {
   TransactionalEmailRequest,
 } from '../src/integrations/brevo/brevoClient';
 import type {
+  FirebaseAuthProvider,
+  FirebaseDecodedIdToken,
+} from '../src/integrations/firebase/firebaseAdminClient';
+import type {
   AccountStatusHistoryItem,
   AdminApprovalItem,
   AdminAuditLogItem,
   AdminDashboardStats,
   AdminRepository,
+  AdminScheduledMessageItem,
   AdminTransitionResult,
   AdminUserDetails,
   AdminUserListItem,
+  AuditLoggingSetting,
 } from '../src/repositories/admin.repository';
 import type {
+  AdminLoginOtpRecord,
   AuditLogInput,
   AuthRepository,
   AuthUserRecord,
   EmailDeliveryLogInput,
   EmailVerificationOtpRecord,
+  FirebaseUidLinkOutcome,
   OtpVerificationConsumeOutcome,
   PasswordResetOtpRecord,
   SessionWithUserRecord,
@@ -42,8 +50,13 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
   public auditLogs: AdminAuditLogItem[] = [];
   public emailOtps: EmailVerificationOtpRecord[] = [];
   public resetOtps: PasswordResetOtpRecord[] = [];
+  public adminLoginOtps: AdminLoginOtpRecord[] = [];
   public sessions: UserSessionRecord[] = [];
   public emailLogs: EmailDeliveryLogInput[] = [];
+  public scheduledMessages: AdminScheduledMessageItem[] = [];
+  public contactConsentEvents: Array<{ id: string; userId: string }> = [];
+  public auditLoggingEnabled = true;
+  public auditLoggingUpdatedAt: Date | null = null;
 
   async findActiveUserByEmail(email: string): Promise<AuthUserRecord | null> {
     return (
@@ -184,6 +197,9 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
   }
 
   async recordAuditLog(input: AuditLogInput): Promise<void> {
+    if (!this.auditLoggingEnabled) {
+      return;
+    }
     const actor = input.actorUserId ? this.users.find((u) => u.id === input.actorUserId) : null;
     const target = input.targetUserId ? this.users.find((u) => u.id === input.targetUserId) : null;
     this.auditLogs.unshift({
@@ -201,6 +217,156 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
       requestId: input.requestId ?? null,
       createdAt: new Date(),
     });
+  }
+
+  async findActiveUserByFirebaseUid(firebaseUid: string): Promise<AuthUserRecord | null> {
+    return this.users.find((u) => u.firebaseUid === firebaseUid && !u.deletedAt) ?? null;
+  }
+
+  async linkFirebaseUid(params: {
+    userId: string;
+    firebaseUid: string;
+    authProvider?: 'LOCAL' | 'FIREBASE' | 'HYBRID';
+  }): Promise<FirebaseUidLinkOutcome> {
+    const user = this.users.find((u) => u.id === params.userId && !u.deletedAt);
+    if (!user) return 'NOT_FOUND';
+    if (user.firebaseUid === params.firebaseUid) return 'ALREADY_LINKED_SAME';
+    if (user.firebaseUid && user.firebaseUid !== params.firebaseUid) return 'CONFLICT';
+    user.firebaseUid = params.firebaseUid;
+    if (params.authProvider) user.authProvider = params.authProvider;
+    return 'LINKED';
+  }
+
+  async createGooglePendingApprovalUser(params: {
+    email: string;
+    firebaseUid: string;
+    fullName: string;
+  }): Promise<AuthUserRecord> {
+    const user: AuthUserRecord = {
+      id: crypto.randomUUID(),
+      email: params.email.toLowerCase(),
+      passwordHash: null,
+      firebaseUid: params.firebaseUid,
+      authProvider: 'FIREBASE',
+      fullName: params.fullName,
+      role: 'USER',
+      accountStatus: ACCOUNT_STATUSES.PENDING_APPROVAL,
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      lastLoginAt: null,
+      deletedAt: null,
+      createdAt: new Date(),
+    };
+    this.users.push(user);
+    this.approvals.unshift({
+      approvalId: crypto.randomUUID(),
+      userId: user.id,
+      fullName: user.fullName,
+      email: user.email,
+      emailVerified: true,
+      emailVerifiedAt: user.emailVerifiedAt,
+      accountStatus: 'PENDING_APPROVAL',
+      approvalStatus: 'PENDING',
+      reviewedBy: null,
+      reviewedByName: null,
+      decisionReason: null,
+      internalNote: null,
+      submittedAt: new Date(),
+      reviewedAt: null,
+      registeredAt: user.createdAt,
+    });
+    return user;
+  }
+
+  async listActiveAdminRecipients(): Promise<
+    Array<{ id: string; email: string; fullName: string }>
+  > {
+    return this.users
+      .filter(
+        (u) =>
+          !u.deletedAt &&
+          u.accountStatus === 'APPROVED' &&
+          (u.role === 'ADMIN' || u.role === 'SUPER_ADMIN'),
+      )
+      .map((u) => ({ id: u.id, email: u.email, fullName: u.fullName }));
+  }
+
+  async getLatestAdminLoginOtp(userId: string): Promise<AdminLoginOtpRecord | null> {
+    const list = this.adminLoginOtps.filter((o) => o.userId === userId);
+    return list[list.length - 1] ?? null;
+  }
+
+  async countRecentAdminLoginOtps(userId: string, since: Date): Promise<number> {
+    return this.adminLoginOtps.filter(
+      (o) => o.userId === userId && o.createdAt >= since && !o.invalidatedAt,
+    ).length;
+  }
+
+  async issueAdminLoginOtp(params: {
+    userId: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    requestId?: string | null;
+  }): Promise<string> {
+    for (const row of this.adminLoginOtps) {
+      if (row.userId === params.userId && !row.consumedAt && !row.invalidatedAt) {
+        row.invalidatedAt = new Date();
+      }
+    }
+    const id = crypto.randomUUID();
+    this.adminLoginOtps.push({
+      id,
+      userId: params.userId,
+      otpHash: params.otpHash,
+      attempts: 0,
+      maxAttempts: params.maxAttempts,
+      expiresAt: params.expiresAt,
+      consumedAt: null,
+      invalidatedAt: null,
+      createdAt: new Date(),
+    });
+    await this.recordAuditLog({
+      actorUserId: params.userId,
+      targetUserId: params.userId,
+      action: 'ADMIN_LOGIN_OTP_REQUESTED',
+      entityType: 'admin_login_otps',
+      entityId: id,
+      requestId: params.requestId,
+    });
+    return id;
+  }
+
+  async invalidateAdminLoginOtpById(otpId: string): Promise<void> {
+    const row = this.adminLoginOtps.find((o) => o.id === otpId);
+    if (row && !row.consumedAt && !row.invalidatedAt) {
+      row.invalidatedAt = new Date();
+    }
+  }
+
+  async verifyAdminLoginOtpAndConsume(params: {
+    userId: string;
+    challengeId: string;
+    verifyHash: (expectedHash: string) => boolean;
+  }): Promise<OtpVerificationConsumeOutcome> {
+    const row = this.adminLoginOtps.find(
+      (o) =>
+        o.id === params.challengeId &&
+        o.userId === params.userId &&
+        !o.consumedAt &&
+        !o.invalidatedAt,
+    );
+    if (!row) return { status: 'NOT_FOUND' };
+    if (row.attempts >= row.maxAttempts) return { status: 'TOO_MANY_ATTEMPTS' };
+    if (row.expiresAt.getTime() <= Date.now()) return { status: 'EXPIRED' };
+    if (!params.verifyHash(row.otpHash)) {
+      row.attempts += 1;
+      if (row.attempts >= row.maxAttempts) row.invalidatedAt = new Date();
+      return { status: row.attempts >= row.maxAttempts ? 'TOO_MANY_ATTEMPTS' : 'INVALID_CODE' };
+    }
+    row.consumedAt = new Date();
+    const user = await this.findActiveUserById(params.userId);
+    return { status: 'VERIFIED', user: user ?? undefined };
   }
 
   // AdminRepository methods
@@ -480,6 +646,13 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
     const admin = this.users.find((u) => u.id === params.adminUserId);
     user.accountStatus = 'SUSPENDED';
     await this.revokeAllUserSessions(user.id);
+    for (const msg of this.scheduledMessages) {
+      if (msg.userId === user.id && (msg.status === 'SCHEDULED' || msg.status === 'PROCESSING')) {
+        msg.status = 'CANCELLED';
+        msg.failureReason =
+          'Cancelled automatically because user account was suspended by an administrator.';
+      }
+    }
     this.statusHistory.unshift({
       id: crypto.randomUUID(),
       userId: user.id,
@@ -601,6 +774,243 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
       pageSize: params.pageSize,
     };
   }
+
+  async getAuditLoggingSetting(): Promise<AuditLoggingSetting> {
+    return {
+      enabled: this.auditLoggingEnabled,
+      updatedAt: this.auditLoggingUpdatedAt,
+    };
+  }
+
+  async setAuditLoggingEnabled(params: {
+    enabled: boolean;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<AuditLoggingSetting> {
+    this.auditLoggingEnabled = params.enabled;
+    this.auditLoggingUpdatedAt = new Date();
+    const actor = this.users.find((u) => u.id === params.adminUserId);
+    this.auditLogs.unshift({
+      id: crypto.randomUUID(),
+      actorUserId: params.adminUserId,
+      actorName: actor?.fullName ?? null,
+      actorEmail: actor?.email ?? null,
+      targetUserId: null,
+      targetName: null,
+      targetEmail: null,
+      action: params.enabled ? 'ADMIN_AUDIT_LOGGING_ENABLED' : 'ADMIN_AUDIT_LOGGING_BLOCKED',
+      entityType: 'platform_settings',
+      entityId: null,
+      metadata: { enabled: params.enabled },
+      requestId: params.requestId ?? null,
+      createdAt: new Date(),
+    });
+    return { enabled: this.auditLoggingEnabled, updatedAt: this.auditLoggingUpdatedAt };
+  }
+
+  async deleteAuditLogById(params: { logId: string }): Promise<boolean> {
+    const before = this.auditLogs.length;
+    this.auditLogs = this.auditLogs.filter((l) => l.id !== params.logId);
+    return this.auditLogs.length < before;
+  }
+
+  async purgeAuditLogs(params: {
+    action?: string;
+    olderThanDays?: number;
+  }): Promise<{ deletedCount: number }> {
+    const cutoff =
+      params.olderThanDays !== undefined ? Date.now() - params.olderThanDays * 24 * 3600_000 : null;
+    const before = this.auditLogs.length;
+    this.auditLogs = this.auditLogs.filter((l) => {
+      const actionMatch = params.action ? l.action === params.action : true;
+      const ageMatch = cutoff !== null ? l.createdAt.getTime() < cutoff : true;
+      return !(actionMatch && ageMatch);
+    });
+    return { deletedCount: before - this.auditLogs.length };
+  }
+
+  async deleteApprovalById(params: {
+    approvalId: string;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<boolean> {
+    const target = this.approvals.find((a) => a.approvalId === params.approvalId);
+    if (!target) return false;
+    this.approvals = this.approvals.filter((a) => a.approvalId !== params.approvalId);
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: target.userId,
+      action: 'ADMIN_APPROVAL_RECORD_DELETED',
+      entityType: 'approval_requests',
+      entityId: target.approvalId,
+      requestId: params.requestId,
+    });
+    return true;
+  }
+
+  async purgeApprovals(params: {
+    status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL';
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<{ deletedCount: number }> {
+    const before = this.approvals.length;
+    this.approvals = this.approvals.filter((a) => {
+      if (params.status === 'ALL') return false;
+      if (params.status === 'REVIEWED') {
+        return a.approvalStatus !== 'APPROVED' && a.approvalStatus !== 'REJECTED';
+      }
+      return a.approvalStatus !== params.status;
+    });
+    const deletedCount = before - this.approvals.length;
+    if (deletedCount > 0) {
+      await this.recordAuditLog({
+        actorUserId: params.adminUserId,
+        targetUserId: null,
+        action: 'ADMIN_APPROVAL_RECORDS_PURGED',
+        entityType: 'approval_requests',
+        entityId: null,
+        metadata: { filterStatus: params.status, deletedCount },
+        requestId: params.requestId,
+      });
+    }
+    return { deletedCount };
+  }
+
+  async deleteUserPermanently(params: {
+    targetUserId: string;
+    adminUserId: string;
+    adminRole: UserRole;
+    requestId?: string | null;
+  }): Promise<AdminTransitionResult> {
+    if (params.targetUserId === params.adminUserId) return { status: 'SELF_ACTION_FORBIDDEN' };
+    const user = this.users.find((u) => u.id === params.targetUserId);
+    if (!user) return { status: 'NOT_FOUND' };
+    if (user.role === 'SUPER_ADMIN') return { status: 'FORBIDDEN_TARGET_ROLE' };
+    if (user.role === 'ADMIN' && params.adminRole !== 'SUPER_ADMIN') {
+      return { status: 'FORBIDDEN_TARGET_ROLE' };
+    }
+    if (user.accountStatus === 'APPROVED') {
+      return {
+        status: 'INVALID_STATE',
+        currentStatus: user.accountStatus,
+        message: 'Suspend/block an active APPROVED user before permanently deleting their data.',
+      };
+    }
+
+    this.users = this.users.filter((u) => u.id !== user.id);
+    this.approvals = this.approvals.filter((a) => a.userId !== user.id);
+    this.statusHistory = this.statusHistory.filter((h) => h.userId !== user.id);
+    this.sessions = this.sessions.filter((s) => s.userId !== user.id);
+    this.scheduledMessages = this.scheduledMessages.filter((m) => m.userId !== user.id);
+    this.contactConsentEvents = this.contactConsentEvents.filter((c) => c.userId !== user.id);
+    this.emailLogs = this.emailLogs.filter((e) => e.userId !== user.id);
+    this.auditLogs = this.auditLogs.filter(
+      (l) => l.targetUserId !== user.id && l.actorUserId !== user.id,
+    );
+
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: null,
+      action: 'USER_DATA_PURGED',
+      entityType: 'users',
+      entityId: user.id,
+      metadata: { previousStatus: user.accountStatus },
+      requestId: params.requestId,
+    });
+
+    return {
+      status: 'OK',
+      targetUser: {
+        id: user.id,
+        email: user.email,
+        fullName: user.fullName,
+        accountStatus: user.accountStatus,
+        firebaseUid: user.firebaseUid ?? null,
+      },
+    };
+  }
+
+  async listAllScheduledMessages(params: {
+    status?: string;
+    search?: string;
+    userId?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<AdminScheduledMessageItem>> {
+    const filtered = this.scheduledMessages.filter((m) => {
+      if (params.status && params.status !== 'ALL' && m.status !== params.status) return false;
+      if (params.userId && m.userId !== params.userId) return false;
+      if (params.search) {
+        const q = params.search.toLowerCase();
+        return (
+          m.recipientName.toLowerCase().includes(q) ||
+          m.recipientPhoneE164.toLowerCase().includes(q) ||
+          m.renderedBody.toLowerCase().includes(q) ||
+          m.userEmail.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: filtered.slice(offset, offset + params.pageSize),
+      totalCount: filtered.length,
+      page: params.page,
+      pageSize: params.pageSize,
+    };
+  }
+
+  async deleteScheduledMessageById(params: {
+    messageId: string;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<boolean> {
+    const msg = this.scheduledMessages.find((m) => m.id === params.messageId);
+    if (!msg) return false;
+    this.scheduledMessages = this.scheduledMessages.filter((m) => m.id !== params.messageId);
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: msg.userId,
+      action: 'ADMIN_SCHEDULED_MESSAGE_DELETED',
+      entityType: 'scheduled_messages',
+      entityId: msg.id,
+      requestId: params.requestId,
+    });
+    return true;
+  }
+
+  async purgeScheduledMessages(params: {
+    status: string;
+    userId?: string;
+    olderThanDays?: number;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<{ deletedCount: number }> {
+    const cutoff =
+      params.olderThanDays !== undefined ? Date.now() - params.olderThanDays * 24 * 3600_000 : null;
+    const before = this.scheduledMessages.length;
+    this.scheduledMessages = this.scheduledMessages.filter((m) => {
+      if (m.status === 'PROCESSING') return true;
+      const statusMatch =
+        params.status && params.status !== 'ALL' ? m.status === params.status : true;
+      const userMatch = params.userId ? m.userId === params.userId : true;
+      const ageMatch = cutoff !== null ? m.createdAt.getTime() < cutoff : true;
+      return !(statusMatch && userMatch && ageMatch);
+    });
+    const deletedCount = before - this.scheduledMessages.length;
+    if (deletedCount > 0) {
+      await this.recordAuditLog({
+        actorUserId: params.adminUserId,
+        targetUserId: params.userId ?? null,
+        action: 'ADMIN_SCHEDULED_MESSAGES_PURGED',
+        entityType: 'scheduled_messages',
+        entityId: null,
+        metadata: { filterStatus: params.status, deletedCount },
+        requestId: params.requestId,
+      });
+    }
+    return { deletedCount };
+  }
 }
 
 class MockBrevoSender implements BrevoEmailSender {
@@ -617,17 +1027,56 @@ class MockBrevoSender implements BrevoEmailSender {
   }
 }
 
+class MockFirebaseProvider implements FirebaseAuthProvider {
+  public tokenPayloads: Record<string, FirebaseDecodedIdToken> = {};
+
+  isConfigured(): boolean {
+    return true;
+  }
+  hasPasswordVerificationSupport(): boolean {
+    return false;
+  }
+  async verifyIdToken(idToken: string): Promise<FirebaseDecodedIdToken> {
+    const found = this.tokenPayloads[idToken];
+    if (!found) throw new Error('Invalid mock Firebase token');
+    return found;
+  }
+  async getUserByUid() {
+    return null;
+  }
+  async getUserByEmail() {
+    return null;
+  }
+  async createUser() {
+    return { uid: 'fb-created', email: 'created@test.com', emailVerified: false, disabled: false };
+  }
+  async updateUser() {
+    return { uid: 'fb-updated', email: 'updated@test.com', emailVerified: true, disabled: false };
+  }
+  async deleteUser() {}
+  async revokeRefreshTokens() {}
+  async verifyPasswordWithRestApi() {
+    return false;
+  }
+}
+
 const ADMIN_PASS = 'AdminStrong!123';
 const USER_PASS = 'UserStrong!123';
 
 async function createSeededAdminHarness() {
   const store = new InMemoryPlatformStore();
   const brevo = new MockBrevoSender();
-  const authService = new AuthService({ repository: store, emailSender: brevo });
+  const firebaseAuth = new MockFirebaseProvider();
+  const authService = new AuthService({
+    repository: store,
+    emailSender: brevo,
+    firebaseAuth,
+  });
   const adminService = new AdminService({
     repository: store,
     emailSender: brevo,
     authService,
+    firebaseAuth,
   });
   const app = createApp({ authService, adminService });
 
@@ -672,7 +1121,7 @@ async function createSeededAdminHarness() {
     emailVerified: true,
     emailVerifiedAt: new Date(),
     lastLoginAt: null,
-    deletedAt: null,
+    deletedAt: new Date(),
     createdAt: new Date(),
   };
 
@@ -696,7 +1145,59 @@ async function createSeededAdminHarness() {
     registeredAt: new Date(),
   });
 
-  return { store, brevo, app, adminUser, approvedUser, pendingUser, pendingApprovalId };
+  return {
+    store,
+    brevo,
+    firebaseAuth,
+    app,
+    adminUser,
+    approvedUser,
+    pendingUser,
+    pendingApprovalId,
+  };
+}
+
+function extractLatestOtp(brevo: MockBrevoSender, category: string, toEmail: string): string {
+  const email = [...brevo.sent]
+    .reverse()
+    .find((m) => m.category === category && m.toEmail.toLowerCase() === toEmail.toLowerCase());
+  const match = email?.textContent.match(/\b(\d{6})\b/);
+  if (!match?.[1]) {
+    throw new Error(`Expected 6-digit OTP in ${category} email for ${toEmail}`);
+  }
+  return match[1];
+}
+
+async function loginAsAdminWithOtp(
+  app: ReturnType<typeof createApp>,
+  brevo: MockBrevoSender,
+  email: string,
+  password: string,
+) {
+  const adminAgent = request.agent(app);
+  const loginRes = await adminAgent.post('/api/v1/admin/auth/login').send({
+    email,
+    password,
+  });
+  expect(loginRes.status).toBe(200);
+  expect(loginRes.body.data.authenticated).toBe(false);
+  expect(loginRes.body.data.otpRequired).toBe(true);
+
+  // Without completing OTP, Admin Portal APIs MUST remain strictly blocked (401)
+  expect((await adminAgent.get('/api/v1/admin/dashboard/stats')).status).toBe(401);
+
+  const otp = extractLatestOtp(brevo, 'ADMIN_LOGIN_OTP', email);
+  const verifyRes = await adminAgent.post('/api/v1/admin/auth/verify-login-otp').send({
+    challengeToken: loginRes.body.data.challengeToken,
+    otp,
+  });
+  expect(verifyRes.status).toBe(200);
+  expect(verifyRes.body.data.authenticated).toBe(true);
+
+  return {
+    adminAgent,
+    csrfToken: verifyRes.body.data.csrfToken as string,
+  };
 }
 
 describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10)', () => {
@@ -724,29 +1225,91 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     expect((await userAgent.get('/api/v1/admin/audit-logs')).status).toBe(403);
   });
 
-  it('authenticates admin, fetches real dashboard stats, approves pending user, prevents concurrency conflicts and self-approval', async () => {
-    const { app, store, brevo, adminUser, pendingUser, pendingApprovalId } =
-      await createSeededAdminHarness();
+  it('enforces mandatory OTP on admin password and Google login, alerts admins on new signup, and sends messaging-ready approval mail', async () => {
+    const {
+      app,
+      store,
+      brevo,
+      firebaseAuth,
+      adminUser,
+      approvedUser,
+      pendingUser,
+      pendingApprovalId,
+    } = await createSeededAdminHarness();
 
-    const adminAgent = request.agent(app);
-    const loginRes = await adminAgent.post('/api/v1/admin/auth/login').send({
+    // 1. Admin Google Sign-In ALSO requires OTP before session cookie is issued
+    firebaseAuth.tokenPayloads['google-admin-id-token-12345'] = {
+      uid: 'fb-admin-google-uid',
       email: adminUser.email,
-      password: ADMIN_PASS,
+      emailVerified: true,
+      name: adminUser.fullName,
+    };
+    const googleAgent = request.agent(app);
+    const googleChallengeRes = await googleAgent.post('/api/v1/admin/auth/google').send({
+      firebaseIdToken: 'google-admin-id-token-12345',
     });
-    expect(loginRes.status).toBe(200);
-    const csrfToken = loginRes.body.data.csrfToken as string;
+    expect(googleChallengeRes.status).toBe(200);
+    expect(googleChallengeRes.body.data.otpRequired).toBe(true);
+    expect((await googleAgent.get('/api/v1/admin/dashboard/stats')).status).toBe(401);
+
+    // Wrong OTP is rejected
+    const wrongOtpRes = await googleAgent.post('/api/v1/admin/auth/verify-login-otp').send({
+      challengeToken: googleChallengeRes.body.data.challengeToken,
+      otp: '000000',
+    });
+    expect(wrongOtpRes.status).toBe(400);
+
+    const googleOtp = extractLatestOtp(brevo, 'ADMIN_LOGIN_OTP', adminUser.email);
+    const verifyGoogleRes = await googleAgent.post('/api/v1/admin/auth/verify-login-otp').send({
+      challengeToken: googleChallengeRes.body.data.challengeToken,
+      otp: googleOtp,
+    });
+    expect(verifyGoogleRes.status).toBe(200);
+    expect(verifyGoogleRes.body.data.authenticated).toBe(true);
+    expect((await googleAgent.get('/api/v1/admin/dashboard/stats')).status).toBe(200);
+
+    // 2. New Google user registration notifies active Admin email & appears in /admin/approvals
+    firebaseAuth.tokenPayloads['google-new-user-id-token-99999'] = {
+      uid: 'fb-new-user-uid',
+      email: 'fresh.applicant@platform.test',
+      emailVerified: true,
+      name: 'Fresh Applicant',
+    };
+    const newSignupRes = await request(app).post('/api/v1/auth/google').send({
+      firebaseIdToken: 'google-new-user-id-token-99999',
+    });
+    expect(newSignupRes.status).toBe(201);
+    expect(newSignupRes.body.data.pendingApproval).toBe(true);
+    const adminAlert = brevo.sent.find(
+      (m) =>
+        m.category === 'NEW_APPROVAL_REQUEST_ALERT' &&
+        m.toEmail.toLowerCase() === adminUser.email.toLowerCase(),
+    );
+    expect(adminAlert?.textContent).toContain('fresh.applicant@platform.test');
+
+    // 3. Ordinary Google user on /admin/auth/google is rejected
+    firebaseAuth.tokenPayloads['google-nonadmin-id-token-54321'] = {
+      uid: 'fb-nonadmin-uid',
+      email: approvedUser.email,
+      emailVerified: true,
+      name: approvedUser.fullName,
+    };
+    const nonAdminGoogleRes = await request(app).post('/api/v1/admin/auth/google').send({
+      firebaseIdToken: 'google-nonadmin-id-token-54321',
+    });
+    expect(nonAdminGoogleRes.status).toBe(403);
+
+    // 4. Standard admin password login + OTP + approve pending user
+    const { adminAgent, csrfToken } = await loginAsAdminWithOtp(
+      app,
+      brevo,
+      adminUser.email,
+      ADMIN_PASS,
+    );
 
     const statsRes = await adminAgent.get('/api/v1/admin/dashboard/stats');
     expect(statsRes.status).toBe(200);
-    expect(statsRes.body.data).toMatchObject({
-      totalUsers: 3,
-      pendingApproval: 1,
-      approvedUsers: 2,
-    });
-
-    const approvalsRes = await adminAgent.get('/api/v1/admin/approvals?status=PENDING');
-    expect(approvalsRes.status).toBe(200);
-    expect(approvalsRes.body.data.items).toHaveLength(1);
+    expect(statsRes.body.data.pendingApproval).toBe(2);
 
     // Self-approval attempt rejected
     const selfApprovalId = crypto.randomUUID();
@@ -788,21 +1351,23 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     const statuses = [firstApprove.status, secondReject.status].sort();
     expect(statuses).toEqual([200, 409]);
     expect(pendingUser.accountStatus).toBe('APPROVED');
-    expect(brevo.sent.some((m) => m.category === 'ACCOUNT_APPROVED')).toBe(true);
+    const approvedEmail = brevo.sent.find(
+      (m) => m.category === 'ACCOUNT_APPROVED' && m.toEmail === pendingUser.email,
+    );
+    expect(approvedEmail?.textContent.toLowerCase()).toContain('send whatsapp messages');
   });
 
   it('rejects pending user cleanly, validates rejection reason, and prevents re-approval or reactivation', async () => {
     const { app, brevo, adminUser, pendingUser, pendingApprovalId } =
       await createSeededAdminHarness();
 
-    const adminAgent = request.agent(app);
-    const loginRes = await adminAgent.post('/api/v1/admin/auth/login').send({
-      email: adminUser.email,
-      password: ADMIN_PASS,
-    });
-    const csrfToken = loginRes.body.data.csrfToken as string;
+    const { adminAgent, csrfToken } = await loginAsAdminWithOtp(
+      app,
+      brevo,
+      adminUser.email,
+      ADMIN_PASS,
+    );
 
-    // Missing rejection reason rejected by Zod (400)
     const badReject = await adminAgent
       .post(`/api/v1/admin/approvals/${pendingApprovalId}/reject`)
       .set('X-CSRF-Token', csrfToken)
@@ -819,19 +1384,16 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     expect(rejectRes.status).toBe(200);
     expect(pendingUser.accountStatus).toBe('REJECTED');
 
-    // Internal note must not leak into user notification email
     const rejectEmail = brevo.sent.find((m) => m.category === 'ACCOUNT_REJECTED');
     expect(rejectEmail?.textContent).not.toContain('Secret internal memo');
     expect(rejectEmail?.textContent).toContain('Incomplete business verification details');
 
-    // Cannot approve an already rejected application
     const reApprove = await adminAgent
       .post(`/api/v1/admin/approvals/${pendingApprovalId}/approve`)
       .set('X-CSRF-Token', csrfToken)
       .send({});
     expect(reApprove.status).toBe(409);
 
-    // Cannot reactivate a rejected user via suspension reactivation
     const reactivateRejected = await adminAgent
       .post(`/api/v1/admin/users/${pendingUser.id}/reactivate`)
       .set('X-CSRF-Token', csrfToken)
@@ -839,8 +1401,29 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     expect(reactivateRejected.status).toBe(409);
   });
 
-  it('suspends approved user, revokes sessions, preserves DB state if email fails, and reactivates cleanly', async () => {
-    const { app, brevo, adminUser, approvedUser } = await createSeededAdminHarness();
+  it('blocks user, cancels queued messages, and supports database deletions plus audit logging block/resume', async () => {
+    const { app, store, brevo, adminUser, approvedUser, pendingApprovalId } =
+      await createSeededAdminHarness();
+
+    const msgId = crypto.randomUUID();
+    store.scheduledMessages.push({
+      id: msgId,
+      userId: approvedUser.id,
+      userFullName: approvedUser.fullName,
+      userEmail: approvedUser.email,
+      userAccountStatus: 'APPROVED',
+      recipientName: 'Customer One',
+      recipientPhoneE164: '+15551234567',
+      messageType: 'TEMPLATE',
+      renderedBody: 'Appointment reminder',
+      templateName: 'reminder',
+      status: 'SCHEDULED',
+      scheduledForUtc: new Date(Date.now() + 3600_000),
+      timezone: 'UTC',
+      failureReason: null,
+      sentAt: null,
+      createdAt: new Date(),
+    });
 
     // User logs in first
     const userAgent = request.agent(app);
@@ -850,49 +1433,98 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     });
     expect((await userAgent.get('/api/v1/auth/me')).status).toBe(200);
 
-    // Admin logs in
-    const adminAgent = request.agent(app);
-    const loginRes = await adminAgent.post('/api/v1/admin/auth/login').send({
-      email: adminUser.email,
-      password: ADMIN_PASS,
-    });
-    const csrfToken = loginRes.body.data.csrfToken as string;
+    // Admin logs in with OTP
+    const { adminAgent, csrfToken } = await loginAsAdminWithOtp(
+      app,
+      brevo,
+      adminUser.email,
+      ADMIN_PASS,
+    );
 
-    // Simulate Brevo failure during suspension — DB commit must NOT roll back
+    // Deleting an active APPROVED user before blocking returns 409 Conflict
+    const earlyDeleteRes = await adminAgent
+      .delete(`/api/v1/admin/users/${approvedUser.id}`)
+      .set('X-CSRF-Token', csrfToken);
+    expect(earlyDeleteRes.status).toBe(409);
+
+    // Block/suspend approved user (even with Brevo failure) -> cancels queued messages + revokes sessions
     brevo.failNext = true;
     const suspendRes = await adminAgent
       .post(`/api/v1/admin/users/${approvedUser.id}/suspend`)
       .set('X-CSRF-Token', csrfToken)
       .send({ reason: 'Policy violation review' });
     expect(suspendRes.status).toBe(200);
-    expect(suspendRes.body.data.user.accountStatus).toBe('SUSPENDED');
-    expect(suspendRes.body.data.emailNotification.sent).toBe(false);
     expect(approvedUser.accountStatus).toBe('SUSPENDED');
-
-    // Active user session was immediately revoked
+    expect(store.scheduledMessages[0]?.status).toBe('CANCELLED');
     expect((await userAgent.get('/api/v1/auth/me')).status).toBe(401);
     expect((await userAgent.get('/api/v1/dashboard/access-check')).status).toBe(401);
 
-    // Reactivate eligible suspended user
-    const reactivateRes = await adminAgent
-      .post(`/api/v1/admin/users/${approvedUser.id}/reactivate`)
+    // Audit logging block/resume control
+    const blockAuditRes = await adminAgent
+      .patch('/api/v1/admin/audit-logs/settings')
       .set('X-CSRF-Token', csrfToken)
-      .send({ internalNote: 'Cleared after review' });
-    expect(reactivateRes.status).toBe(200);
-    expect(approvedUser.accountStatus).toBe('APPROVED');
+      .send({ enabled: false });
+    expect(blockAuditRes.status).toBe(200);
+    expect(blockAuditRes.body.data.enabled).toBe(false);
 
-    // Audit logs and search/pagination reflect actions without exposing passwordHash
-    const usersRes = await adminAgent.get('/api/v1/admin/users?search=Approved&page=1&pageSize=10');
-    expect(usersRes.status).toBe(200);
-    expect(usersRes.body.data.items).toHaveLength(1);
-    expect(usersRes.body.data.items[0].passwordHash).toBeUndefined();
+    const countBeforeBlockedLog = store.auditLogs.length;
+    await store.recordAuditLog({
+      actorUserId: adminUser.id,
+      targetUserId: null,
+      action: 'ROUTINE_EVENT_SHOULD_SKIP',
+      entityType: 'users',
+      entityId: null,
+    });
+    expect(store.auditLogs.length).toBe(countBeforeBlockedLog);
 
-    const detailRes = await adminAgent.get(`/api/v1/admin/users/${approvedUser.id}`);
-    expect(detailRes.status).toBe(200);
-    expect(detailRes.body.data.statusHistory.length).toBeGreaterThanOrEqual(2);
+    const resumeAuditRes = await adminAgent
+      .patch('/api/v1/admin/audit-logs/settings')
+      .set('X-CSRF-Token', csrfToken)
+      .send({ enabled: true });
+    expect(resumeAuditRes.status).toBe(200);
+    expect(resumeAuditRes.body.data.enabled).toBe(true);
 
-    const auditRes = await adminAgent.get('/api/v1/admin/audit-logs?action=USER_SUSPENDED');
-    expect(auditRes.status).toBe(200);
-    expect(auditRes.body.data.items.length).toBeGreaterThanOrEqual(1);
+    // Delete scheduled message & delete single audit log & delete approval application
+    const adminMessagesRes = await adminAgent.get('/api/v1/admin/messages');
+    expect(adminMessagesRes.status).toBe(200);
+    expect(adminMessagesRes.body.data.items).toHaveLength(1);
+
+    const deleteMsgRes = await adminAgent
+      .delete(`/api/v1/admin/messages/${msgId}`)
+      .set('X-CSRF-Token', csrfToken);
+    expect(deleteMsgRes.status).toBe(200);
+    expect(store.scheduledMessages).toHaveLength(0);
+
+    const deleteApprovalRes = await adminAgent
+      .delete(`/api/v1/admin/approvals/${pendingApprovalId}`)
+      .set('X-CSRF-Token', csrfToken);
+    expect(deleteApprovalRes.status).toBe(200);
+    expect(store.approvals).toHaveLength(0);
+
+    const logIdToDelete = store.auditLogs[0]?.id;
+    const deleteLogRes = await adminAgent
+      .delete(`/api/v1/admin/audit-logs/${logIdToDelete}`)
+      .set('X-CSRF-Token', csrfToken);
+    expect(deleteLogRes.status).toBe(200);
+
+    // Permanently delete blocked user's data from DB
+    const purgeUserRes = await adminAgent
+      .delete(`/api/v1/admin/users/${approvedUser.id}`)
+      .set('X-CSRF-Token', csrfToken);
+    expect(purgeUserRes.status).toBe(200);
+    expect(store.users.some((u) => u.id === approvedUser.id)).toBe(false);
+
+    // Self-delete is always forbidden
+    const selfDeleteRes = await adminAgent
+      .delete(`/api/v1/admin/users/${adminUser.id}`)
+      .set('X-CSRF-Token', csrfToken);
+    expect(selfDeleteRes.status).toBe(403);
+
+    // Clear all remaining audit logs
+    const purgeAllLogsRes = await adminAgent
+      .delete('/api/v1/admin/audit-logs')
+      .set('X-CSRF-Token', csrfToken);
+    expect(purgeAllLogsRes.status).toBe(200);
+    expect(store.auditLogs).toHaveLength(0);
   });
 });

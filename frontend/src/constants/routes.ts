@@ -29,6 +29,7 @@ export const ADMIN_ROUTES = {
   userDetail: (userId: string) => `/admin/users/${userId}`,
   APPROVALS: '/admin/approvals',
   AUDIT_LOGS: '/admin/audit-logs',
+  MESSAGES: '/admin/messages',
   ACTIVITY: '/admin/activity',
   SETTINGS: '/admin/settings',
 } as const;

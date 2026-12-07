@@ -40,6 +40,15 @@ describe('Environment parsing & integration readiness', () => {
     });
     expect(getIntegrationReadiness(configured).firebase).toBe('configured');
 
+    const configuredFromJson = parseEnv({
+      FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        project_id: 'demo-json-proj',
+        client_email: 'firebase-admin@demo-json-proj.iam.gserviceaccount.com',
+        private_key: '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n',
+      }),
+    });
+    expect(getIntegrationReadiness(configuredFromJson).firebase).toBe('configured');
+
     const normalizedOrigins = parseEnv({
       FRONTEND_URL: 'https://app.example.com/, https://preview.example.com/',
     });

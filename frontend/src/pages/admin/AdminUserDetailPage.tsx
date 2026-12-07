@@ -1,6 +1,6 @@
-import { ArrowLeft, Ban, CheckCircle2, RotateCcw, XCircle } from 'lucide-react';
+import { ArrowLeft, Ban, CheckCircle2, RotateCcw, Trash2, XCircle } from 'lucide-react';
 import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AccountStatusBadge,
   ConfirmAdminActionModal,
@@ -11,6 +11,7 @@ import { ADMIN_ROUTES } from '../../constants/routes';
 import {
   useAdminUserDetails,
   useApproveRegistrationMutation,
+  useDeleteUserMutation,
   useReactivateUserMutation,
   useRejectRegistrationMutation,
   useSuspendUserMutation,
@@ -20,6 +21,7 @@ import { usePageMeta } from '../../hooks/usePageMeta';
 
 export function AdminUserDetailPage() {
   const { userId = '' } = useParams<{ userId: string }>();
+  const navigate = useNavigate();
   const { user: currentAdmin } = useAuth();
   const detailsQuery = useAdminUserDetails(userId);
   const [modalMode, setModalMode] = useState<AdminActionMode | null>(null);
@@ -28,6 +30,7 @@ export function AdminUserDetailPage() {
   const rejectMutation = useRejectRegistrationMutation();
   const suspendMutation = useSuspendUserMutation();
   const reactivateMutation = useReactivateUserMutation();
+  const deleteMutation = useDeleteUserMutation();
 
   usePageMeta({
     title: 'User Account Details — Admin Portal',
@@ -70,6 +73,7 @@ export function AdminUserDetailPage() {
     !isSelf && user.accountStatus === 'PENDING_APPROVAL' && Boolean(user.activePendingApprovalId);
   const canSuspend = !isSelf && user.accountStatus === 'APPROVED' && user.role !== 'SUPER_ADMIN';
   const canReactivate = !isSelf && user.accountStatus === 'SUSPENDED';
+  const canDelete = !isSelf && user.accountStatus !== 'APPROVED' && user.role !== 'SUPER_ADMIN';
 
   const handleConfirmAction = async (payload: { reason?: string; internalNote?: string }) => {
     if (!modalMode) return;
@@ -96,6 +100,11 @@ export function AdminUserDetailPage() {
         userId: user.id,
         internalNote: payload.internalNote,
       });
+    } else if (modalMode === 'delete_user') {
+      await deleteMutation.mutateAsync(user.id);
+      setModalMode(null);
+      navigate(ADMIN_ROUTES.USERS, { replace: true });
+      return;
     }
 
     setModalMode(null);
@@ -153,6 +162,17 @@ export function AdminUserDetailPage() {
               onClick={() => setModalMode('reactivate')}
             >
               Reactivate Account
+            </Button>
+          )}
+          {canDelete && (
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
+              leftIcon={<Trash2 className="h-4 w-4" />}
+              onClick={() => setModalMode('delete_user')}
+            >
+              Delete User Data
             </Button>
           )}
         </div>
@@ -337,7 +357,8 @@ export function AdminUserDetailPage() {
             approveMutation.isPending ||
             rejectMutation.isPending ||
             suspendMutation.isPending ||
-            reactivateMutation.isPending
+            reactivateMutation.isPending ||
+            deleteMutation.isPending
           }
           onClose={() => setModalMode(null)}
           onConfirm={handleConfirmAction}

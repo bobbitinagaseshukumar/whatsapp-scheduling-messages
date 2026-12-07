@@ -13,6 +13,7 @@ import type {
   FirebaseUserRecordSummary,
 } from '../src/integrations/firebase/firebaseAdminClient';
 import type {
+  AdminLoginOtpRecord,
   AuditLogInput,
   AuthProviderType,
   AuthRepository,
@@ -35,6 +36,7 @@ class InMemoryAuthRepository implements AuthRepository {
   public users: AuthUserRecord[] = [];
   public emailOtps: EmailVerificationOtpRecord[] = [];
   public resetOtps: PasswordResetOtpRecord[] = [];
+  public adminLoginOtps: AdminLoginOtpRecord[] = [];
   public sessions: UserSessionRecord[] = [];
   public auditLogs: AuditLogInput[] = [];
   public emailLogs: EmailDeliveryLogInput[] = [];
@@ -413,6 +415,75 @@ class InMemoryAuthRepository implements AuthRepository {
 
   async recordAuditLog(input: AuditLogInput): Promise<void> {
     this.auditLogs.push(input);
+  }
+
+  async getLatestAdminLoginOtp(userId: string): Promise<AdminLoginOtpRecord | null> {
+    const list = this.adminLoginOtps.filter((item) => item.userId === userId);
+    return list[list.length - 1] ?? null;
+  }
+
+  async countRecentAdminLoginOtps(userId: string, since: Date): Promise<number> {
+    return this.adminLoginOtps.filter(
+      (item) => item.userId === userId && item.createdAt >= since && !item.invalidatedAt,
+    ).length;
+  }
+
+  async issueAdminLoginOtp(params: {
+    userId: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+  }): Promise<string> {
+    for (const otp of this.adminLoginOtps) {
+      if (otp.userId === params.userId && !otp.consumedAt && !otp.invalidatedAt) {
+        otp.invalidatedAt = new Date();
+      }
+    }
+    const id = crypto.randomUUID();
+    this.adminLoginOtps.push({
+      id,
+      userId: params.userId,
+      otpHash: params.otpHash,
+      attempts: 0,
+      maxAttempts: params.maxAttempts,
+      expiresAt: params.expiresAt,
+      consumedAt: null,
+      invalidatedAt: null,
+      createdAt: new Date(),
+    });
+    return id;
+  }
+
+  async invalidateAdminLoginOtpById(otpId: string): Promise<void> {
+    const otp = this.adminLoginOtps.find((item) => item.id === otpId);
+    if (otp && !otp.consumedAt && !otp.invalidatedAt) {
+      otp.invalidatedAt = new Date();
+    }
+  }
+
+  async verifyAdminLoginOtpAndConsume(params: {
+    userId: string;
+    challengeId: string;
+    verifyHash: (expectedHash: string) => boolean;
+  }): Promise<OtpVerificationConsumeOutcome> {
+    const otp = this.adminLoginOtps.find(
+      (item) =>
+        item.id === params.challengeId &&
+        item.userId === params.userId &&
+        !item.consumedAt &&
+        !item.invalidatedAt,
+    );
+    if (!otp) return { status: 'NOT_FOUND' };
+    if (otp.attempts >= otp.maxAttempts) return { status: 'TOO_MANY_ATTEMPTS' };
+    if (otp.expiresAt.getTime() <= Date.now()) return { status: 'EXPIRED' };
+    if (!params.verifyHash(otp.otpHash)) {
+      otp.attempts += 1;
+      if (otp.attempts >= otp.maxAttempts) otp.invalidatedAt = new Date();
+      return { status: otp.attempts >= otp.maxAttempts ? 'TOO_MANY_ATTEMPTS' : 'INVALID_CODE' };
+    }
+    otp.consumedAt = new Date();
+    const user = await this.findActiveUserById(params.userId);
+    return { status: 'VERIFIED', user: user ?? undefined };
   }
 }
 
@@ -1044,7 +1115,7 @@ describe('Firebase Auth + Brevo OTP Integration & Distributed Recovery (Prompt 1
 
   it('safely JIT-migrates legacy PostgreSQL users preserving roles/status and blocks conflicting Firebase UID hijacks', async () => {
     const firebaseAuth = new MockFirebaseAuthProvider();
-    const { app, repository } = createAuthTestHarness({ firebaseAuth });
+    const { app, repository, emailSender } = createAuthTestHarness({ firebaseAuth });
 
     const legacyAdminId = crypto.randomUUID();
     repository.users.push({
@@ -1069,8 +1140,25 @@ describe('Firebase Auth + Brevo OTP Integration & Distributed Recovery (Prompt 1
     });
 
     expect(adminLoginRes.status).toBe(200);
-    expect(adminLoginRes.body.data.migratedToFirebase).toBe(true);
-    expect(adminLoginRes.body.data.user.role).toBe('SUPER_ADMIN');
+    expect(adminLoginRes.body.data.authenticated).toBe(false);
+    expect(adminLoginRes.body.data.otpRequired).toBe(true);
+
+    const adminOtp = [...emailSender.sentEmails]
+      .reverse()
+      .find(
+        (m) =>
+          m.category === 'ADMIN_LOGIN_OTP' &&
+          m.toEmail.toLowerCase() === 'legacy.admin@example.com',
+      )?.extractedOtp;
+    expect(adminOtp).toBeTruthy();
+
+    const adminVerifyRes = await request(app).post('/api/v1/admin/auth/verify-login-otp').send({
+      challengeToken: adminLoginRes.body.data.challengeToken,
+      otp: adminOtp,
+    });
+    expect(adminVerifyRes.status).toBe(200);
+    expect(adminVerifyRes.body.data.migratedToFirebase).toBe(true);
+    expect(adminVerifyRes.body.data.user.role).toBe('SUPER_ADMIN');
     expect(repository.users[0]!.firebaseUid).toBeTruthy();
     expect(repository.auditLogs.some((a) => a.action === 'LEGACY_USER_MIGRATED_TO_FIREBASE')).toBe(
       true,

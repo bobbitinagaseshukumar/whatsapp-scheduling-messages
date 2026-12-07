@@ -48,6 +48,18 @@ export interface PasswordResetOtpRecord {
   createdAt: Date;
 }
 
+export interface AdminLoginOtpRecord {
+  id: string;
+  userId: string;
+  otpHash: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: Date;
+  consumedAt: Date | null;
+  invalidatedAt: Date | null;
+  createdAt: Date;
+}
+
 export interface UserSessionRecord {
   id: string;
   userId: string;
@@ -199,6 +211,25 @@ export interface AuthRepository {
 
   recordEmailDelivery(input: EmailDeliveryLogInput): Promise<void>;
   recordAuditLog(input: AuditLogInput): Promise<void>;
+
+  listActiveAdminRecipients?(): Promise<Array<{ id: string; email: string; fullName: string }>>;
+  getLatestAdminLoginOtp?(userId: string): Promise<AdminLoginOtpRecord | null>;
+  countRecentAdminLoginOtps?(userId: string, since: Date): Promise<number>;
+  issueAdminLoginOtp?(params: {
+    userId: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    requestId?: string | null;
+  }): Promise<string>;
+  invalidateAdminLoginOtpById?(otpId: string): Promise<void>;
+  verifyAdminLoginOtpAndConsume?(params: {
+    userId: string;
+    challengeId: string;
+    verifyHash: (expectedHash: string) => boolean;
+  }): Promise<OtpVerificationConsumeOutcome>;
 }
 
 interface JoinedUserRow {
@@ -1219,6 +1250,174 @@ export class PgAuthRepository implements AuthRepository {
         input.userAgent ?? null,
       ],
     );
+  }
+
+  async listActiveAdminRecipients(): Promise<
+    Array<{ id: string; email: string; fullName: string }>
+  > {
+    const result = await queryDb<{ id: string; email: string; full_name: string }>(
+      `SELECT DISTINCT u.id, u.email::text AS email, up.full_name
+       FROM users u
+       JOIN user_profiles up ON up.user_id = u.id
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE u.deleted_at IS NULL
+         AND u.account_status = 'APPROVED'
+         AND u.email_verified = TRUE
+         AND ur.role IN ('ADMIN', 'SUPER_ADMIN')`,
+    );
+    return result.rows.map((row) => ({
+      id: row.id,
+      email: row.email,
+      fullName: row.full_name,
+    }));
+  }
+
+  async getLatestAdminLoginOtp(userId: string): Promise<AdminLoginOtpRecord | null> {
+    const result = await queryDb<{
+      id: string;
+      user_id: string;
+      otp_hash: string;
+      attempts: number;
+      max_attempts: number;
+      expires_at: Date;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date;
+    }>(
+      `SELECT id, user_id, otp_hash, attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
+       FROM admin_login_otps
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [userId],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.user_id,
+      otpHash: row.otp_hash,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      expiresAt: row.expires_at,
+      consumedAt: row.consumed_at,
+      invalidatedAt: row.invalidated_at,
+      createdAt: row.created_at,
+    };
+  }
+
+  async countRecentAdminLoginOtps(userId: string, since: Date): Promise<number> {
+    const result = await queryDb<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM admin_login_otps
+       WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL`,
+      [userId, since],
+    );
+    return Number(result.rows[0]?.count ?? '0');
+  }
+
+  async issueAdminLoginOtp(params: {
+    userId: string;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    requestId?: string | null;
+  }): Promise<string> {
+    return withTransaction(async (client) => {
+      await client.query(
+        `UPDATE admin_login_otps
+         SET invalidated_at = NOW()
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+        [params.userId],
+      );
+
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO admin_login_otps (user_id, otp_hash, max_attempts, expires_at)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id`,
+        [params.userId, params.otpHash, params.maxAttempts, params.expiresAt],
+      );
+
+      await insertAuditLogWithClient(client, {
+        actorUserId: params.userId,
+        targetUserId: params.userId,
+        action: 'ADMIN_LOGIN_OTP_REQUESTED',
+        entityType: 'admin_login_otps',
+        entityId: inserted.rows[0].id,
+        requestId: params.requestId,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      });
+
+      return inserted.rows[0].id;
+    });
+  }
+
+  async invalidateAdminLoginOtpById(otpId: string): Promise<void> {
+    await queryDb(
+      `UPDATE admin_login_otps
+       SET invalidated_at = NOW()
+       WHERE id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+      [otpId],
+    );
+  }
+
+  async verifyAdminLoginOtpAndConsume(params: {
+    userId: string;
+    challengeId: string;
+    verifyHash: (expectedHash: string) => boolean;
+  }): Promise<OtpVerificationConsumeOutcome> {
+    return withTransaction(async (client) => {
+      const otpQuery = await client.query<{
+        id: string;
+        otp_hash: string;
+        attempts: number;
+        max_attempts: number;
+        expires_at: Date;
+      }>(
+        `SELECT id, otp_hash, attempts, max_attempts, expires_at
+         FROM admin_login_otps
+         WHERE id = $1 AND user_id = $2 AND consumed_at IS NULL AND invalidated_at IS NULL
+         LIMIT 1
+         FOR UPDATE`,
+        [params.challengeId, params.userId],
+      );
+
+      const otpRow = otpQuery.rows[0];
+      if (!otpRow) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      if (otpRow.attempts >= otpRow.max_attempts) {
+        return { status: 'TOO_MANY_ATTEMPTS' };
+      }
+
+      if (otpRow.expires_at.getTime() <= Date.now()) {
+        return { status: 'EXPIRED' };
+      }
+
+      if (!params.verifyHash(otpRow.otp_hash)) {
+        const nextAttempts = otpRow.attempts + 1;
+        await client.query(
+          `UPDATE admin_login_otps
+           SET attempts = $2,
+               invalidated_at = CASE WHEN $2 >= max_attempts THEN NOW() ELSE invalidated_at END
+           WHERE id = $1`,
+          [otpRow.id, nextAttempts],
+        );
+        return {
+          status: nextAttempts >= otpRow.max_attempts ? 'TOO_MANY_ATTEMPTS' : 'INVALID_CODE',
+        };
+      }
+
+      await client.query(`UPDATE admin_login_otps SET consumed_at = NOW() WHERE id = $1`, [
+        otpRow.id,
+      ]);
+
+      return { status: 'VERIFIED' };
+    });
   }
 }
 

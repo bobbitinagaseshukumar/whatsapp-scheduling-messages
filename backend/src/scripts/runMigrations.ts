@@ -476,6 +476,47 @@ export async function verifyMigrationObjectsInTx(
       ];
     }
 
+    case '0011': {
+      const tables = ['admin_login_otps', 'platform_settings'];
+      const tblRes = await client.query<{
+        tablename: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname AS tablename, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])`,
+        [tables],
+      );
+      if (
+        tblRes.rows.length !== tables.length ||
+        tblRes.rows.some((r) => !r.relrowsecurity || !r.relforcerowsecurity)
+      ) {
+        throw new Error(
+          'Migration 0011 verification failed: admin_login_otps or platform_settings missing or FORCE ROW LEVEL SECURITY not enabled.',
+        );
+      }
+
+      await assertTrue(
+        client,
+        `SELECT (
+          EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_admin_login_otps_user_active')
+          AND EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'admin_login_otps' AND policyname = 'admin_login_otps_deny_client')
+          AND EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'platform_settings' AND policyname = 'platform_settings_deny_client')
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'admin_audit_logs' AND t.tgname = 'trg_admin_audit_logs_skip_when_blocked' AND NOT t.tgisinternal)
+        ) AS ok`,
+        'Migration 0011 verification failed: missing admin_login_otps index, policies, or audit log trigger.',
+      );
+
+      return [
+        'table:admin_login_otps',
+        'table:platform_settings',
+        'index:idx_admin_login_otps_user_active',
+        'trigger:trg_admin_audit_logs_skip_when_blocked',
+      ];
+    }
+
     default:
       return [];
   }

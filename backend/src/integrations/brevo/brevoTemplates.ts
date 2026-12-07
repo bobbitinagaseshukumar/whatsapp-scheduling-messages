@@ -111,19 +111,82 @@ export function buildEmailVerifiedPendingApprovalEmail(params: {
   };
 }
 
-export function buildAccountApprovedEmail(params: { fullName: string }): RenderedEmailTemplate {
+export function buildAccountApprovedEmail(params: {
+  fullName: string;
+  loginUrl?: string;
+}): RenderedEmailTemplate {
   const safeName = escapeHtml(params.fullName);
-  const subject = 'Your WhatsApp Scheduler account has been approved';
+  const subject = 'Your WhatsApp Scheduler account is approved — you can now send messages';
+  const safeLoginUrl = params.loginUrl ? escapeHtml(params.loginUrl) : null;
+  const loginActionHtml = safeLoginUrl
+    ? `<p style="margin-top:20px;"><a href="${safeLoginUrl}" style="display:inline-block;padding:12px 20px;border-radius:10px;background-color:#16a34a;color:#ffffff;font-weight:600;text-decoration:none;">Log in &amp; Start Messaging</a></p>`
+    : '';
+  const loginActionText = params.loginUrl ? `\n\nLog in here: ${params.loginUrl}` : '';
 
   return {
     subject,
     htmlContent: wrapEmailLayout(
-      'Account Approved',
+      'Account Approved — You Can Now Send Messages',
       `<p>Hello ${safeName},</p>
        <p>Your <strong>WhatsApp Scheduler</strong> account has been approved by an administrator.</p>
-       <p>You may now log in to access your private workspace and authorize an eligible WhatsApp Business account via Meta.</p>`,
+       <p>You can now log in, connect your WhatsApp Business account via Meta, manage contacts, and schedule or send WhatsApp messages.</p>
+       ${loginActionHtml}`,
     ),
-    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler account has been approved. You may now log in to access your dashboard.`,
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler account has been approved! You can now log in, connect your WhatsApp Business account, and schedule or send WhatsApp messages.${loginActionText}`,
+  };
+}
+
+export function buildAdminNewApprovalAlertEmail(params: {
+  applicantName: string;
+  applicantEmail: string;
+  signupMethod: 'EMAIL_OTP' | 'GOOGLE';
+  approvalsUrl: string;
+}): RenderedEmailTemplate {
+  const safeApplicantName = escapeHtml(params.applicantName);
+  const safeApplicantEmail = escapeHtml(params.applicantEmail);
+  const safeApprovalsUrl = escapeHtml(params.approvalsUrl);
+  const methodLabel = params.signupMethod === 'GOOGLE' ? 'Google Sign-In' : 'Verified Email OTP';
+  const subject = `New user awaiting approval: ${params.applicantName} (${params.applicantEmail})`;
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'New Account Pending Approval',
+      `<p>A new user has verified their identity and is waiting for administrator review on <strong>WhatsApp Scheduler</strong>.</p>
+       <div style="margin:18px 0;padding:14px 16px;border-radius:10px;background-color:#f8fafc;border:1px solid #e2e8f0;">
+         <p style="margin:0 0 6px;"><strong>Applicant:</strong> ${safeApplicantName}</p>
+         <p style="margin:0 0 6px;"><strong>Email:</strong> ${safeApplicantEmail}</p>
+         <p style="margin:0;"><strong>Verification Method:</strong> ${escapeHtml(methodLabel)}</p>
+       </div>
+       <p>Open your Administrator Dashboard to approve or reject this application:</p>
+       <p style="margin-top:16px;"><a href="${safeApprovalsUrl}" style="display:inline-block;padding:12px 20px;border-radius:10px;background-color:#0f172a;color:#ffffff;font-weight:600;text-decoration:none;">Review Pending Approvals</a></p>`,
+    ),
+    textContent: `New account awaiting administrator approval on WhatsApp Scheduler:\n\nApplicant: ${params.applicantName}\nEmail: ${params.applicantEmail}\nMethod: ${methodLabel}\n\nReview in the Admin Portal: ${params.approvalsUrl}`,
+  };
+}
+
+export function buildAdminLoginOtpEmail(params: {
+  fullName: string;
+  otp: string;
+  expiryMinutes: number;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeOtp = escapeHtml(params.otp);
+  const subject = 'Administrator Portal login verification code — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Administrator Sign-In Verification',
+      `<p>Hello ${safeName},</p>
+       <p>Enter this one-time verification code to complete your sign-in to the <strong>WhatsApp Scheduler Administrator Portal</strong>:</p>
+       <div style="margin:24px 0;padding:18px;border-radius:12px;background-color:#f8fafc;border:1px solid #cbd5e1;text-align:center;">
+         <span style="font-size:30px;font-weight:700;letter-spacing:8px;color:#0f172a;">${safeOtp}</span>
+       </div>
+       <p>This code expires in <strong>${params.expiryMinutes} minutes</strong> and is required for every administrator login.</p>
+       <p style="font-size:13px;color:#b91c1c;">Security alert: If you did not attempt to sign in to the Admin Portal, do not share this code and change your password immediately.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler Administrator Portal login verification code is: ${params.otp}\n\nThis code expires in ${params.expiryMinutes} minutes. If you did not initiate this login, secure your account immediately.`,
   };
 }
 

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiClientError } from '../src/api/client';
@@ -28,16 +28,29 @@ vi.mock('../src/services/authService', async (importOriginal) => {
 vi.mock('../src/services/adminService', () => ({
   adminService: {
     login: vi.fn(),
+    googleLogin: vi.fn(),
+    verifyLoginOtp: vi.fn(),
+    resendLoginOtp: vi.fn(),
     getDashboardStats: vi.fn(),
     getRecentActivity: vi.fn(),
     listApprovals: vi.fn(),
     approveRequest: vi.fn(),
     rejectRequest: vi.fn(),
+    deleteApproval: vi.fn(),
+    purgeApprovals: vi.fn(),
     listUsers: vi.fn(),
     getUserDetails: vi.fn(),
     suspendUser: vi.fn(),
     reactivateUser: vi.fn(),
+    deleteUser: vi.fn(),
     listAuditLogs: vi.fn(),
+    getAuditLoggingSetting: vi.fn(),
+    setAuditLoggingEnabled: vi.fn(),
+    deleteAuditLog: vi.fn(),
+    purgeAuditLogs: vi.fn(),
+    listMessages: vi.fn(),
+    deleteMessage: vi.fn(),
+    purgeMessages: vi.fn(),
   },
 }));
 
@@ -122,6 +135,10 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
         createdAt: '2026-12-06T12:00:00.000Z',
       },
     ]);
+    mockedAdminService.getAuditLoggingSetting.mockResolvedValue({
+      enabled: true,
+      updatedAt: '2026-12-06T12:00:00.000Z',
+    });
   });
 
   it('redirects unauthenticated visitors from /admin/dashboard to /admin/login and blocks ordinary users', async () => {
@@ -149,15 +166,27 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
     expect(await screen.findByRole('heading', { name: 'Access Denied' })).toBeInTheDocument();
   });
 
-  it('validates admin login and navigates to /admin/dashboard displaying live stats and error retry', async () => {
+  it('enforces mandatory admin login OTP, shows Google login button, and navigates to /admin/dashboard displaying live stats', async () => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/admin/login');
     render(<App />);
+
+    expect(await screen.findByRole('button', { name: 'Continue with Google' })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Sign In to Admin Portal' }));
     expect(await screen.findByText(/Email address is required/i)).toBeInTheDocument();
 
     mockedAdminService.login.mockResolvedValueOnce({
+      authenticated: false,
+      otpRequired: true,
+      challengeToken: 'admin-challenge-token-1234567890',
+      emailMasked: 'ad***@platform.test',
+      expiresInMinutes: 10,
+      cooldownSeconds: 60,
+      message: 'A 6-digit verification code has been sent to your administrator email address.',
+    });
+
+    mockedAdminService.verifyLoginOtp.mockResolvedValueOnce({
       authenticated: true,
       user: {
         id: 'admin-1',
@@ -175,6 +204,19 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
     await user.type(screen.getByLabelText('Administrator email'), 'admin@platform.test');
     await user.type(screen.getByLabelText('Password'), 'AdminStrong!123');
     await user.click(screen.getByRole('button', { name: 'Sign In to Admin Portal' }));
+
+    expect(await screen.findByText(/Code sent to ad\*\*\*@platform\.test/i)).toBeInTheDocument();
+    for (let i = 1; i <= 6; i++) {
+      await user.type(screen.getByLabelText(`Digit ${i} of 6`), String(i));
+    }
+    await user.click(screen.getByRole('button', { name: /Verify OTP & Open Admin Portal/i }));
+
+    await waitFor(() => {
+      expect(mockedAdminService.verifyLoginOtp).toHaveBeenCalledWith({
+        challengeToken: 'admin-challenge-token-1234567890',
+        otp: '123456',
+      });
+    });
 
     expect(
       await screen.findByText(/Could not load administrator statistics/i, {}, { timeout: 4000 }),
@@ -486,6 +528,156 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
         },
         'admin-csrf-1',
       );
+    });
+  });
+
+  it('supports audit logging block/resume, log deletion, scheduled messages deletion, approvals cleanup, and blocked user data deletion', async () => {
+    const user = userEvent.setup();
+    mockAuthenticatedAdmin();
+
+    // 1. Audit logging block/resume & deletion
+    mockedAdminService.listAuditLogs.mockResolvedValue({
+      items: [
+        {
+          id: 'audit-del-1',
+          actorUserId: 'admin-1',
+          actorName: 'Chief Admin',
+          actorEmail: 'admin@platform.test',
+          targetUserId: 'u-blocked-1',
+          targetName: 'Blocked Person',
+          targetEmail: 'blocked@test.com',
+          action: 'USER_SUSPENDED',
+          entityType: 'users',
+          entityId: 'u-blocked-1',
+          metadata: {},
+          requestId: 'req-del-1',
+          createdAt: '2026-12-06T12:30:00.000Z',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedAdminService.setAuditLoggingEnabled.mockResolvedValue({
+      enabled: false,
+      updatedAt: '2026-12-07T10:00:00.000Z',
+    });
+    mockedAdminService.deleteAuditLog.mockResolvedValue({
+      deletedLogId: 'audit-del-1',
+      message: 'Audit log entry removed from database.',
+    });
+
+    window.history.pushState({}, '', '/admin/audit-logs');
+    render(<App />);
+
+    expect(await screen.findByText('Blocked Person')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Block Audit Logging' }));
+    await waitFor(() => {
+      expect(mockedAdminService.setAuditLoggingEnabled).toHaveBeenCalledWith({
+        enabled: false,
+        csrfToken: 'admin-csrf-1',
+      });
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm Delete' }),
+    );
+    await waitFor(() => {
+      expect(mockedAdminService.deleteAuditLog).toHaveBeenCalledWith({
+        logId: 'audit-del-1',
+        csrfToken: 'admin-csrf-1',
+      });
+    });
+
+    // 2. Scheduled messages storage view & delete
+    mockedAdminService.listMessages.mockResolvedValue({
+      items: [
+        {
+          id: 'msg-admin-1',
+          userId: 'u-blocked-1',
+          userFullName: 'Blocked User',
+          userEmail: 'blocked@test.com',
+          userAccountStatus: 'SUSPENDED',
+          recipientName: 'Client A',
+          recipientPhoneE164: '+15550001111',
+          messageType: 'TEMPLATE',
+          renderedBody: 'Hello reminder',
+          templateName: 'reminder',
+          status: 'CANCELLED',
+          scheduledForUtc: '2026-12-08T10:00:00.000Z',
+          timezone: 'UTC',
+          failureReason: 'Cancelled automatically because user account was suspended.',
+          sentAt: null,
+          createdAt: '2026-12-07T10:00:00.000Z',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedAdminService.deleteMessage.mockResolvedValue({
+      deletedMessageId: 'msg-admin-1',
+      message: 'Scheduled message permanently deleted from database.',
+    });
+
+    cleanup();
+    window.history.pushState({}, '', '/admin/messages');
+    render(<App />);
+
+    expect(await screen.findByText('Client A')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm Delete' }),
+    );
+    await waitFor(() => {
+      expect(mockedAdminService.deleteMessage).toHaveBeenCalledWith({
+        messageId: 'msg-admin-1',
+        csrfToken: 'admin-csrf-1',
+      });
+    });
+
+    // 3. Delete suspended/blocked user data from /admin/users
+    mockedAdminService.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 'u-blocked-1',
+          fullName: 'Blocked User',
+          email: 'blocked@test.com',
+          role: 'USER',
+          emailVerified: true,
+          accountStatus: 'SUSPENDED',
+          lastLoginAt: null,
+          createdAt: '2026-12-01T10:00:00.000Z',
+          updatedAt: '2026-12-01T10:00:00.000Z',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 10,
+      totalPages: 1,
+    });
+    mockedAdminService.deleteUser.mockResolvedValue({
+      deletedUserId: 'u-blocked-1',
+      message: 'User account and associated data permanently deleted from the database.',
+    });
+
+    cleanup();
+    window.history.pushState({}, '', '/admin/users?status=SUSPENDED');
+    render(<App />);
+
+    expect(await screen.findByText('Blocked User')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete Permanently' }),
+    );
+    await waitFor(() => {
+      expect(mockedAdminService.deleteUser).toHaveBeenCalledWith({
+        userId: 'u-blocked-1',
+        csrfToken: 'admin-csrf-1',
+      });
     });
   });
 });

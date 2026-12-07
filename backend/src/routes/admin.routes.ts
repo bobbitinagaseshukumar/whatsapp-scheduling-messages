@@ -8,9 +8,16 @@ import { defaultAdminService, type AdminService } from '../services/admin.servic
 import { defaultAuthService, type AuthService } from '../services/auth.service';
 import { USER_ROLES } from '../types/roles';
 import {
+  adminMessageIdParamSchema,
+  adminMessagesQuerySchema,
   adminUserIdParamSchema,
   approvalIdParamSchema,
   approveRegistrationBodySchema,
+  auditLoggingToggleBodySchema,
+  auditLogIdParamSchema,
+  deleteAdminMessagesQuerySchema,
+  deleteApprovalsQuerySchema,
+  deleteAuditLogsQuerySchema,
   listApprovalsQuerySchema,
   listAuditLogsQuerySchema,
   listUsersQuerySchema,
@@ -18,7 +25,12 @@ import {
   rejectRegistrationBodySchema,
   suspendUserBodySchema,
 } from '../validators/admin.validator';
-import { loginBodySchema } from '../validators/auth.validator';
+import {
+  adminLoginResendOtpBodySchema,
+  adminLoginVerifyOtpBodySchema,
+  firebaseSessionBodySchema,
+  loginBodySchema,
+} from '../validators/auth.validator';
 
 export function createAdminRouter(deps?: {
   adminService?: AdminService;
@@ -31,12 +43,30 @@ export function createAdminRouter(deps?: {
   const csrfMiddleware = createCsrfMiddleware(authService);
   const sensitiveActionLimiter = createApiRateLimiter(30);
 
-  // Admin portal login (rate-limited, enforces ADMIN/SUPER_ADMIN role before issuing session)
+  // Admin portal authentication (enforces ADMIN/SUPER_ADMIN role + mandatory email OTP before issuing session)
   router.post(
     '/auth/login',
     createApiRateLimiter(20),
     validateRequest({ body: loginBodySchema }),
     controller.adminLogin,
+  );
+  router.post(
+    '/auth/google',
+    createApiRateLimiter(20),
+    validateRequest({ body: firebaseSessionBodySchema }),
+    controller.adminGoogleLogin,
+  );
+  router.post(
+    '/auth/verify-login-otp',
+    createApiRateLimiter(30),
+    validateRequest({ body: adminLoginVerifyOtpBodySchema }),
+    controller.verifyAdminLoginOtp,
+  );
+  router.post(
+    '/auth/resend-login-otp',
+    createApiRateLimiter(15),
+    validateRequest({ body: adminLoginResendOtpBodySchema }),
+    controller.resendAdminLoginOtp,
   );
 
   // All endpoints below require authenticated, approved ADMIN or SUPER_ADMIN actor
@@ -73,6 +103,20 @@ export function createAdminRouter(deps?: {
     validateRequest({ params: approvalIdParamSchema, body: rejectRegistrationBodySchema }),
     controller.rejectRegistration,
   );
+  router.delete(
+    '/approvals/:approvalId',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ params: approvalIdParamSchema }),
+    controller.deleteApproval,
+  );
+  router.delete(
+    '/approvals',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ query: deleteApprovalsQuerySchema }),
+    controller.purgeApprovals,
+  );
 
   router.get('/users', validateRequest({ query: listUsersQuerySchema }), controller.listUsers);
   router.get(
@@ -94,11 +138,60 @@ export function createAdminRouter(deps?: {
     validateRequest({ params: adminUserIdParamSchema, body: reactivateUserBodySchema }),
     controller.reactivateUser,
   );
+  router.delete(
+    '/users/:userId',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ params: adminUserIdParamSchema }),
+    controller.deleteUser,
+  );
 
+  router.get('/audit-logs/settings', controller.getAuditLoggingSetting);
+  router.patch(
+    '/audit-logs/settings',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ body: auditLoggingToggleBodySchema }),
+    controller.setAuditLoggingEnabled,
+  );
   router.get(
     '/audit-logs',
     validateRequest({ query: listAuditLogsQuerySchema }),
     controller.listAuditLogs,
+  );
+  router.delete(
+    '/audit-logs/:logId',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ params: auditLogIdParamSchema }),
+    controller.deleteAuditLog,
+  );
+  router.delete(
+    '/audit-logs',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ query: deleteAuditLogsQuerySchema }),
+    controller.purgeAuditLogs,
+  );
+
+  router.get(
+    '/messages',
+    validateRequest({ query: adminMessagesQuerySchema }),
+    controller.listAllScheduledMessages,
+  );
+  router.delete(
+    '/messages/:messageId',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ params: adminMessageIdParamSchema }),
+    controller.deleteScheduledMessage,
+  );
+  router.delete(
+    '/messages',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ query: deleteAdminMessagesQuerySchema }),
+    controller.purgeScheduledMessages,
   );
 
   return router;

@@ -83,10 +83,40 @@ export interface AdminUserDetails {
   recentActivity: AdminAuditLogItem[];
 }
 
+export interface AdminScheduledMessageItem {
+  id: string;
+  userId: string;
+  userFullName: string | null;
+  userEmail: string;
+  userAccountStatus: AccountStatus;
+  recipientName: string;
+  recipientPhoneE164: string;
+  messageType: string;
+  renderedBody: string;
+  templateName: string | null;
+  status: string;
+  scheduledForUtc: Date;
+  timezone: string;
+  failureReason: string | null;
+  sentAt: Date | null;
+  createdAt: Date;
+}
+
+export interface AuditLoggingSetting {
+  enabled: boolean;
+  updatedAt: Date | null;
+}
+
 export type AdminTransitionResult =
   | {
       status: 'OK';
-      targetUser: { id: string; email: string; fullName: string; accountStatus: AccountStatus };
+      targetUser: {
+        id: string;
+        email: string;
+        fullName: string;
+        accountStatus: AccountStatus;
+        firebaseUid?: string | null;
+      };
       approvalId?: string;
     }
   | { status: 'NOT_FOUND' }
@@ -161,6 +191,72 @@ export interface AdminRepository {
     page: number;
     pageSize: number;
   }): Promise<PaginatedResult<AdminAuditLogItem>>;
+
+  getAuditLoggingSetting?(): Promise<AuditLoggingSetting>;
+  setAuditLoggingEnabled?(params: {
+    enabled: boolean;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AuditLoggingSetting>;
+
+  deleteAuditLogById?(params: { logId: string; adminUserId: string }): Promise<boolean>;
+  purgeAuditLogs?(params: {
+    action?: string;
+    olderThanDays?: number;
+    adminUserId: string;
+  }): Promise<{ deletedCount: number }>;
+
+  deleteApprovalById?(params: {
+    approvalId: string;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<boolean>;
+  purgeApprovals?(params: {
+    status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL';
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<{ deletedCount: number }>;
+
+  deleteUserPermanently?(params: {
+    targetUserId: string;
+    adminUserId: string;
+    adminRole: UserRole;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AdminTransitionResult>;
+
+  listAllScheduledMessages?(params: {
+    status?: string;
+    search?: string;
+    userId?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<AdminScheduledMessageItem>>;
+
+  deleteScheduledMessageById?(params: {
+    messageId: string;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<boolean>;
+
+  purgeScheduledMessages?(params: {
+    status: string;
+    userId?: string;
+    olderThanDays?: number;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<{ deletedCount: number }>;
 
   recordAuditLog(input: AuditLogInput): Promise<void>;
   recordEmailDelivery(input: EmailDeliveryLogInput): Promise<void>;
@@ -821,8 +917,9 @@ export class PgAdminRepository implements AdminRepository {
         email: string;
         full_name: string;
         account_status: AccountStatus;
+        firebase_uid: string | null;
       }>(
-        `SELECT u.id, u.email::text, up.full_name, u.account_status
+        `SELECT u.id, u.email::text, up.full_name, u.account_status, u.firebase_uid
          FROM users u
          JOIN user_profiles up ON up.user_id = u.id
          WHERE u.id = $1 AND u.deleted_at IS NULL
@@ -859,6 +956,28 @@ export class PgAdminRepository implements AdminRepository {
          WHERE user_id = $1 AND revoked_at IS NULL`,
         [user.id],
       );
+      const cancelledMessagesRes = await client.query(
+        `UPDATE scheduled_messages
+         SET status = 'CANCELLED',
+             cancelled_at = NOW(),
+             claimed_by = NULL,
+             claimed_at = NULL,
+             lock_expires_at = NULL,
+             failure_code = 'ACCOUNT_SUSPENDED',
+             failure_reason = 'Cancelled automatically because user account was suspended by an administrator.'
+         WHERE user_id = $1
+           AND status IN ('SCHEDULED', 'PROCESSING')
+           AND meta_message_id IS NULL`,
+        [user.id],
+      );
+      await client.query(
+        `UPDATE message_campaigns
+         SET status = 'CANCELLED',
+             cancelled_at = NOW()
+         WHERE user_id = $1
+           AND status IN ('SCHEDULED', 'PROCESSING')`,
+        [user.id],
+      );
       await client.query(
         `INSERT INTO account_status_history (user_id, previous_status, new_status, changed_by, reason, internal_note)
          VALUES ($1, 'APPROVED', 'SUSPENDED', $2, $3, $4)`,
@@ -875,6 +994,7 @@ export class PgAdminRepository implements AdminRepository {
           newStatus: 'SUSPENDED',
           reason: params.reason,
           sessionsRevoked: true,
+          cancelledScheduledMessages: cancelledMessagesRes.rowCount ?? 0,
         },
         requestId: params.requestId,
         ipAddress: params.ipAddress,
@@ -888,6 +1008,7 @@ export class PgAdminRepository implements AdminRepository {
           email: user.email,
           fullName: user.full_name,
           accountStatus: 'SUSPENDED',
+          firebaseUid: user.firebase_uid,
         },
       };
     });
@@ -912,8 +1033,9 @@ export class PgAdminRepository implements AdminRepository {
         full_name: string;
         account_status: AccountStatus;
         email_verified: boolean;
+        firebase_uid: string | null;
       }>(
-        `SELECT u.id, u.email::text, up.full_name, u.account_status, u.email_verified
+        `SELECT u.id, u.email::text, up.full_name, u.account_status, u.email_verified, u.firebase_uid
          FROM users u
          JOIN user_profiles up ON up.user_id = u.id
          WHERE u.id = $1 AND u.deleted_at IS NULL
@@ -987,6 +1109,7 @@ export class PgAdminRepository implements AdminRepository {
           email: user.email,
           fullName: user.full_name,
           accountStatus: 'APPROVED',
+          firebaseUid: user.firebase_uid,
         },
       };
     });
@@ -1088,6 +1211,474 @@ export class PgAdminRepository implements AdminRepository {
       page: params.page,
       pageSize: params.pageSize,
     };
+  }
+
+  async getAuditLoggingSetting(): Promise<AuditLoggingSetting> {
+    const result = await queryDb<{
+      value: { enabled?: boolean } | null;
+      updated_at: Date;
+    }>(
+      `SELECT value, updated_at
+       FROM platform_settings
+       WHERE key = 'audit_logging_enabled'
+       LIMIT 1`,
+    );
+
+    const row = result.rows[0];
+    return {
+      enabled: row?.value?.enabled !== false,
+      updatedAt: row?.updated_at ?? null,
+    };
+  }
+
+  async setAuditLoggingEnabled(params: {
+    enabled: boolean;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AuditLoggingSetting> {
+    return withTransaction(async (client) => {
+      const updated = await client.query<{ value: { enabled?: boolean }; updated_at: Date }>(
+        `INSERT INTO platform_settings (key, value, updated_by)
+         VALUES ('audit_logging_enabled', jsonb_build_object('enabled', $1::boolean), $2)
+         ON CONFLICT (key) DO UPDATE
+           SET value = jsonb_build_object('enabled', $1::boolean),
+               updated_by = $2
+         RETURNING value, updated_at`,
+        [params.enabled, params.adminUserId],
+      );
+
+      await client.query(`SELECT set_config('app.force_audit_log', 'on', true)`);
+      await insertAuditLog(client, {
+        actorUserId: params.adminUserId,
+        targetUserId: null,
+        action: params.enabled ? 'ADMIN_AUDIT_LOGGING_ENABLED' : 'ADMIN_AUDIT_LOGGING_BLOCKED',
+        entityType: 'platform_settings',
+        entityId: null,
+        metadata: { enabled: params.enabled },
+        requestId: params.requestId,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      });
+
+      return {
+        enabled: updated.rows[0]?.value?.enabled !== false,
+        updatedAt: updated.rows[0]?.updated_at ?? null,
+      };
+    });
+  }
+
+  async deleteAuditLogById(params: { logId: string; adminUserId: string }): Promise<boolean> {
+    return withTransaction(async (client) => {
+      await client.query(`SELECT set_config('app.allow_audit_prune', 'on', true)`);
+      const deleted = await client.query(
+        `DELETE FROM admin_audit_logs
+         WHERE id = $1
+         RETURNING id`,
+        [params.logId],
+      );
+      return (deleted.rowCount ?? 0) > 0;
+    });
+  }
+
+  async purgeAuditLogs(params: {
+    action?: string;
+    olderThanDays?: number;
+    adminUserId: string;
+  }): Promise<{ deletedCount: number }> {
+    return withTransaction(async (client) => {
+      await client.query(`SELECT set_config('app.allow_audit_prune', 'on', true)`);
+      const conditions: string[] = [];
+      const values: unknown[] = [];
+
+      if (params.action && params.action.trim().length > 0) {
+        values.push(params.action.trim());
+        conditions.push(`action = $${values.length}`);
+      }
+
+      if (params.olderThanDays !== undefined) {
+        values.push(params.olderThanDays);
+        conditions.push(`created_at < NOW() - make_interval(days => $${values.length}::integer)`);
+      }
+
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const result = await client.query(`DELETE FROM admin_audit_logs ${whereClause}`, values);
+      return { deletedCount: result.rowCount ?? 0 };
+    });
+  }
+
+  async deleteApprovalById(params: {
+    approvalId: string;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<boolean> {
+    return withTransaction(async (client) => {
+      const deleted = await client.query<{ id: string; user_id: string; status: string }>(
+        `DELETE FROM approval_requests
+         WHERE id = $1
+         RETURNING id, user_id, status`,
+        [params.approvalId],
+      );
+      const row = deleted.rows[0];
+      if (!row) {
+        return false;
+      }
+
+      await insertAuditLog(client, {
+        actorUserId: params.adminUserId,
+        targetUserId: row.user_id,
+        action: 'ADMIN_APPROVAL_RECORD_DELETED',
+        entityType: 'approval_requests',
+        entityId: row.id,
+        metadata: { deletedApprovalStatus: row.status },
+        requestId: params.requestId,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      });
+
+      return true;
+    });
+  }
+
+  async purgeApprovals(params: {
+    status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL';
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<{ deletedCount: number }> {
+    return withTransaction(async (client) => {
+      let whereClause = '';
+      const values: unknown[] = [];
+
+      if (params.status === 'REVIEWED') {
+        whereClause = `WHERE status IN ('APPROVED', 'REJECTED')`;
+      } else if (params.status !== 'ALL') {
+        values.push(params.status);
+        whereClause = `WHERE status = $1`;
+      }
+
+      const deleted = await client.query(`DELETE FROM approval_requests ${whereClause}`, values);
+      const deletedCount = deleted.rowCount ?? 0;
+
+      if (deletedCount > 0) {
+        await insertAuditLog(client, {
+          actorUserId: params.adminUserId,
+          targetUserId: null,
+          action: 'ADMIN_APPROVAL_RECORDS_PURGED',
+          entityType: 'approval_requests',
+          entityId: null,
+          metadata: { filterStatus: params.status, deletedCount },
+          requestId: params.requestId,
+          ipAddress: params.ipAddress,
+          userAgent: params.userAgent,
+        });
+      }
+
+      return { deletedCount };
+    });
+  }
+
+  async deleteUserPermanently(params: {
+    targetUserId: string;
+    adminUserId: string;
+    adminRole: UserRole;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AdminTransitionResult> {
+    return withTransaction(async (client) => {
+      if (params.targetUserId === params.adminUserId) {
+        return { status: 'SELF_ACTION_FORBIDDEN' };
+      }
+
+      const userQuery = await client.query<{
+        id: string;
+        email: string;
+        full_name: string | null;
+        account_status: AccountStatus;
+        firebase_uid: string | null;
+      }>(
+        `SELECT u.id, u.email::text, up.full_name, u.account_status, u.firebase_uid
+         FROM users u
+         LEFT JOIN user_profiles up ON up.user_id = u.id
+         WHERE u.id = $1
+         FOR UPDATE OF u`,
+        [params.targetUserId],
+      );
+      const user = userQuery.rows[0];
+      if (!user) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      const rolesQuery = await client.query<{ role: UserRole }>(
+        `SELECT role FROM user_roles WHERE user_id = $1`,
+        [user.id],
+      );
+      const targetRoles = rolesQuery.rows.map((r) => r.role);
+      if (targetRoles.includes('SUPER_ADMIN')) {
+        return { status: 'FORBIDDEN_TARGET_ROLE' };
+      }
+      if (targetRoles.includes('ADMIN') && params.adminRole !== 'SUPER_ADMIN') {
+        return { status: 'FORBIDDEN_TARGET_ROLE' };
+      }
+
+      if (user.account_status === 'APPROVED') {
+        return {
+          status: 'INVALID_STATE',
+          currentStatus: user.account_status,
+          message: 'Suspend/block an active APPROVED user before permanently deleting their data.',
+        };
+      }
+
+      await client.query(`SELECT set_config('app.allow_admin_user_purge', 'on', true)`);
+      await client.query(`SELECT set_config('app.allow_audit_prune', 'on', true)`);
+
+      await client.query(`DELETE FROM message_delivery_attempts WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM scheduled_messages WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM message_campaigns WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM whatsapp_message_templates WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM whatsapp_onboarding_sessions WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM whatsapp_connection_credentials WHERE user_id = $1`, [
+        user.id,
+      ]);
+      await client.query(`DELETE FROM whatsapp_connections WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM whatsapp_business_accounts WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM contact_consent_events WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM contact_tag_assignments WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM contact_tags WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM contacts WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM contact_import_jobs WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM email_delivery_logs WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM admin_login_otps WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM email_change_otps WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM password_change_otps WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM email_verifications WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM password_reset_tokens WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM approval_requests WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM account_status_history WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM user_sessions WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM user_notification_preferences WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM user_roles WHERE user_id = $1`, [user.id]);
+      await client.query(`DELETE FROM user_profiles WHERE user_id = $1`, [user.id]);
+      await client.query(
+        `DELETE FROM admin_audit_logs WHERE target_user_id = $1 OR actor_user_id = $1`,
+        [user.id],
+      );
+      await client.query(`DELETE FROM users WHERE id = $1`, [user.id]);
+
+      await insertAuditLog(client, {
+        actorUserId: params.adminUserId,
+        targetUserId: null,
+        action: 'USER_DATA_PURGED',
+        entityType: 'users',
+        entityId: user.id,
+        metadata: {
+          previousStatus: user.account_status,
+        },
+        requestId: params.requestId,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      });
+
+      return {
+        status: 'OK',
+        targetUser: {
+          id: user.id,
+          email: user.email,
+          fullName: user.full_name ?? 'Deleted User',
+          accountStatus: user.account_status,
+          firebaseUid: user.firebase_uid,
+        },
+      };
+    });
+  }
+
+  async listAllScheduledMessages(params: {
+    status?: string;
+    search?: string;
+    userId?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<AdminScheduledMessageItem>> {
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+
+    if (params.status && params.status !== 'ALL') {
+      values.push(params.status);
+      conditions.push(`sm.status = $${values.length}`);
+    }
+    if (params.userId) {
+      values.push(params.userId);
+      conditions.push(`sm.user_id = $${values.length}::uuid`);
+    }
+    if (params.search && params.search.trim().length > 0) {
+      values.push(`%${params.search.trim()}%`);
+      conditions.push(
+        `(sm.recipient_name ILIKE $${values.length}
+          OR sm.recipient_phone_e164 ILIKE $${values.length}
+          OR sm.rendered_body ILIKE $${values.length}
+          OR u.email::text ILIKE $${values.length}
+          OR COALESCE(up.full_name, '') ILIKE $${values.length})`,
+      );
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const countResult = await queryDb<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM scheduled_messages sm
+       JOIN users u ON u.id = sm.user_id
+       LEFT JOIN user_profiles up ON up.user_id = sm.user_id
+       ${whereClause}`,
+      values,
+    );
+
+    const offset = (params.page - 1) * params.pageSize;
+    const listValues = [...values, params.pageSize, offset];
+
+    const rowsResult = await queryDb<{
+      id: string;
+      user_id: string;
+      user_full_name: string | null;
+      user_email: string;
+      user_account_status: AccountStatus;
+      recipient_name: string;
+      recipient_phone_e164: string;
+      message_type: string;
+      rendered_body: string;
+      template_name: string | null;
+      status: string;
+      scheduled_for_utc: Date;
+      timezone: string;
+      failure_reason: string | null;
+      sent_at: Date | null;
+      created_at: Date;
+    }>(
+      `SELECT sm.id, sm.user_id, up.full_name AS user_full_name, u.email::text AS user_email,
+              u.account_status AS user_account_status, sm.recipient_name, sm.recipient_phone_e164,
+              sm.message_type, sm.rendered_body, sm.template_name, sm.status,
+              sm.scheduled_for_utc, sm.timezone, sm.failure_reason, sm.sent_at, sm.created_at
+       FROM scheduled_messages sm
+       JOIN users u ON u.id = sm.user_id
+       LEFT JOIN user_profiles up ON up.user_id = sm.user_id
+       ${whereClause}
+       ORDER BY sm.scheduled_for_utc DESC, sm.created_at DESC
+       LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
+      listValues,
+    );
+
+    return {
+      items: rowsResult.rows.map((row) => ({
+        id: row.id,
+        userId: row.user_id,
+        userFullName: row.user_full_name,
+        userEmail: row.user_email,
+        userAccountStatus: row.user_account_status,
+        recipientName: row.recipient_name,
+        recipientPhoneE164: row.recipient_phone_e164,
+        messageType: row.message_type,
+        renderedBody: row.rendered_body,
+        templateName: row.template_name,
+        status: row.status,
+        scheduledForUtc: row.scheduled_for_utc,
+        timezone: row.timezone,
+        failureReason: row.failure_reason,
+        sentAt: row.sent_at,
+        createdAt: row.created_at,
+      })),
+      totalCount: Number(countResult.rows[0]?.count ?? '0'),
+      page: params.page,
+      pageSize: params.pageSize,
+    };
+  }
+
+  async deleteScheduledMessageById(params: {
+    messageId: string;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<boolean> {
+    return withTransaction(async (client) => {
+      const deleted = await client.query<{ id: string; user_id: string; status: string }>(
+        `DELETE FROM scheduled_messages
+         WHERE id = $1
+         RETURNING id, user_id, status`,
+        [params.messageId],
+      );
+      const row = deleted.rows[0];
+      if (!row) {
+        return false;
+      }
+
+      await insertAuditLog(client, {
+        actorUserId: params.adminUserId,
+        targetUserId: row.user_id,
+        action: 'ADMIN_SCHEDULED_MESSAGE_DELETED',
+        entityType: 'scheduled_messages',
+        entityId: row.id,
+        metadata: { deletedStatus: row.status },
+        requestId: params.requestId,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      });
+      return true;
+    });
+  }
+
+  async purgeScheduledMessages(params: {
+    status: string;
+    userId?: string;
+    olderThanDays?: number;
+    adminUserId: string;
+    requestId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<{ deletedCount: number }> {
+    return withTransaction(async (client) => {
+      const conditions: string[] = [`status <> 'PROCESSING'`];
+      const values: unknown[] = [];
+
+      if (params.status && params.status !== 'ALL') {
+        values.push(params.status);
+        conditions.push(`status = $${values.length}`);
+      }
+      if (params.userId) {
+        values.push(params.userId);
+        conditions.push(`user_id = $${values.length}::uuid`);
+      }
+      if (params.olderThanDays !== undefined) {
+        values.push(params.olderThanDays);
+        conditions.push(`created_at < NOW() - make_interval(days => $${values.length}::integer)`);
+      }
+
+      const whereClause = `WHERE ${conditions.join(' AND ')}`;
+      const result = await client.query(`DELETE FROM scheduled_messages ${whereClause}`, values);
+      const deletedCount = result.rowCount ?? 0;
+
+      if (deletedCount > 0) {
+        await insertAuditLog(client, {
+          actorUserId: params.adminUserId,
+          targetUserId: params.userId ?? null,
+          action: 'ADMIN_SCHEDULED_MESSAGES_PURGED',
+          entityType: 'scheduled_messages',
+          entityId: null,
+          metadata: {
+            filterStatus: params.status,
+            olderThanDays: params.olderThanDays ?? null,
+            deletedCount,
+          },
+          requestId: params.requestId,
+          ipAddress: params.ipAddress,
+          userAgent: params.userAgent,
+        });
+      }
+
+      return { deletedCount };
+    });
   }
 
   async recordAuditLog(input: AuditLogInput): Promise<void> {

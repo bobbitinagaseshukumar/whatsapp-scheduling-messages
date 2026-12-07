@@ -74,6 +74,13 @@ export function LoginPage() {
         backendLogin: (payload) => authService.login(payload),
       });
 
+      if (!response.authenticated) {
+        navigate(ADMIN_ROUTES.LOGIN, {
+          state: { adminOtpChallenge: response },
+        });
+        return;
+      }
+
       setAuthenticatedSession(response.user, response.csrfToken);
       navigate(resolveDestination(response.user), { replace: true });
     } catch (error) {

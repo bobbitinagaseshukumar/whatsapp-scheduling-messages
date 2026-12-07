@@ -131,6 +131,19 @@ export const resetPasswordBodySchema = z
     path: ['confirmNewPassword'],
   });
 
+export const adminLoginVerifyOtpBodySchema = z
+  .object({
+    challengeToken: z.string().trim().min(20).max(2048),
+    otp: otpSchema,
+  })
+  .strict();
+
+export const adminLoginResendOtpBodySchema = z
+  .object({
+    challengeToken: z.string().trim().min(20).max(2048),
+  })
+  .strict();
+
 export type RegisterInput = z.infer<typeof registerBodySchema>;
 export type VerifyEmailInput = z.infer<typeof verifyEmailBodySchema>;
 export type ResendVerificationInput = z.infer<typeof resendVerificationBodySchema>;
@@ -138,3 +151,5 @@ export type LoginInput = z.infer<typeof loginBodySchema>;
 export type FirebaseSessionInput = z.infer<typeof firebaseSessionBodySchema>;
 export type ForgotPasswordInput = z.infer<typeof forgotPasswordBodySchema>;
 export type ResetPasswordInput = z.infer<typeof resetPasswordBodySchema>;
+export type AdminLoginVerifyOtpInput = z.infer<typeof adminLoginVerifyOtpBodySchema>;
+export type AdminLoginResendOtpInput = z.infer<typeof adminLoginResendOtpBodySchema>;
