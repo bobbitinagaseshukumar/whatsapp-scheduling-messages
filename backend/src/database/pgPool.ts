@@ -4,6 +4,11 @@ import { env } from '../config/env';
 import { AppError, IntegrationNotConfiguredError } from '../utils/appError';
 import { logger } from '../utils/logger';
 import { withTransientRetry } from '../utils/retry';
+import {
+  isLocalDatabaseUrl,
+  isSupabaseDatabaseUrl,
+  SUPABASE_PROD_CA_2021_PEM,
+} from './supabaseRootCa';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -21,16 +26,6 @@ function assertValidTenantUserId(userId: string): string {
 }
 
 let pool: Pool | null = null;
-
-function isLocalDatabaseUrl(databaseUrl: string): boolean {
-  try {
-    const parsed = new URL(databaseUrl);
-    const host = parsed.hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
-  } catch {
-    return false;
-  }
-}
 
 export function normalizePemCertificate(rawCa: string): string {
   let normalized = rawCa.trim();
@@ -127,14 +122,14 @@ export function buildPgPoolSslConfig(
     return { ca: normalizePemCertificate(sslCa), rejectUnauthorized: true };
   }
 
+  if (isSupabaseDatabaseUrl(databaseUrl)) {
+    return { ca: SUPABASE_PROD_CA_2021_PEM, rejectUnauthorized: true };
+  }
+
   if (nodeEnv === 'production') {
     throw new IntegrationNotConfiguredError(
       'DATABASE_SSL_CA for strict production PostgreSQL TLS certificate verification',
     );
-  }
-
-  if (databaseUrl.includes('supabase.')) {
-    return { rejectUnauthorized: false };
   }
 
   return undefined;

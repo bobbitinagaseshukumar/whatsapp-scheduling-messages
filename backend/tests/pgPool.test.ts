@@ -8,6 +8,7 @@ import {
   withPgTransientRetry,
   withUserTransaction,
 } from '../src/database/pgPool';
+import { SUPABASE_PROD_CA_2021_PEM } from '../src/database/supabaseRootCa';
 
 describe('pgPool transaction-local tenant RLS context & strict SSL helpers', () => {
   const originalDatabaseUrl = env.DATABASE_URL;
@@ -17,12 +18,25 @@ describe('pgPool transaction-local tenant RLS context & strict SSL helpers', () 
     (env as { DATABASE_URL?: string }).DATABASE_URL = originalDatabaseUrl;
   });
 
-  it('requires DATABASE_SSL_CA for strict TLS in production while preserving local dev behavior', () => {
+  it('enforces strict TLS verification in production via explicit DATABASE_SSL_CA or verified Supabase Root CA while preserving local dev behavior', () => {
     const remoteSupabase =
       'postgresql://postgres.abc:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres';
+    const remoteCustomDb = 'postgresql://user:pass@custom-pg.example.com:5432/prod';
 
-    expect(() => buildPgPoolSslConfig(remoteSupabase, 'production')).toThrow(/DATABASE_SSL_CA/);
+    // Non-Supabase remote Postgres hosts in production MUST explicitly configure DATABASE_SSL_CA
+    expect(() => buildPgPoolSslConfig(remoteCustomDb, 'production')).toThrow(/DATABASE_SSL_CA/);
 
+    expect(() =>
+      parseEnv({
+        NODE_ENV: 'production',
+        DATABASE_URL: remoteCustomDb,
+        SESSION_SECRET: 's'.repeat(32),
+        CSRF_SECRET: 'c'.repeat(32),
+        WHATSAPP_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64),
+      }),
+    ).toThrow(/DATABASE_SSL_CA/);
+
+    // Supabase hosts use the verified official Supabase Root 2021 CA strictly (rejectUnauthorized: true) when DATABASE_SSL_CA is omitted
     expect(() =>
       parseEnv({
         NODE_ENV: 'production',
@@ -31,8 +45,14 @@ describe('pgPool transaction-local tenant RLS context & strict SSL helpers', () 
         CSRF_SECRET: 'c'.repeat(32),
         WHATSAPP_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64),
       }),
-    ).toThrow(/DATABASE_SSL_CA/);
+    ).not.toThrow();
 
+    expect(buildPgPoolSslConfig(remoteSupabase, 'production')).toEqual({
+      ca: SUPABASE_PROD_CA_2021_PEM,
+      rejectUnauthorized: true,
+    });
+
+    // Explicit DATABASE_SSL_CA always overrides the bundled CA
     expect(
       buildPgPoolSslConfig(
         remoteSupabase,
@@ -44,9 +64,7 @@ describe('pgPool transaction-local tenant RLS context & strict SSL helpers', () 
       rejectUnauthorized: true,
     });
 
-    expect(buildPgPoolSslConfig(remoteSupabase, 'development')).toEqual({
-      rejectUnauthorized: false,
-    });
+    expect(buildPgPoolSslConfig(remoteCustomDb, 'development')).toBeUndefined();
 
     expect(buildPgPoolSslConfig('postgresql://user:pass@localhost:5432/test', 'production')).toBe(
       undefined,

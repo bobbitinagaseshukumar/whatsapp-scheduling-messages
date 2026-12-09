@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 
 describe('Public Homepage & Navigation (Prompt 02/10)', () => {
@@ -149,5 +149,30 @@ describe('Public Homepage & Navigation (Prompt 02/10)', () => {
     expect(
       screen.getByRole('heading', { name: /Contact & Platform Inquiries/i }),
     ).toBeInTheDocument();
+  });
+
+  it('resets scroll position to top when clicking Create Your Account or Login from scrolled landing sections', async () => {
+    const user = userEvent.setup();
+    const scrollSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+    document.documentElement.scrollTop = 2800;
+
+    window.history.pushState({}, '', '/');
+    render(<App />);
+
+    const finalCta = screen.getByRole('region', {
+      name: /Make Your WhatsApp Communication Smarter\./i,
+    });
+    await user.click(within(finalCta).getByRole('link', { name: 'Create Your Account' }));
+    expect(screen.getByRole('heading', { name: 'Create your account' })).toBeInTheDocument();
+    expect(scrollSpy).toHaveBeenCalledWith({ top: 0, left: 0, behavior: 'instant' });
+    expect(document.documentElement.scrollTop).toBe(0);
+
+    document.documentElement.scrollTop = 900;
+    const footer = screen.getByRole('contentinfo');
+    await user.click(within(footer).getByRole('link', { name: 'Login' }));
+    expect(screen.getByRole('heading', { name: 'Sign in to your account' })).toBeInTheDocument();
+    expect(document.documentElement.scrollTop).toBe(0);
+
+    scrollSpy.mockRestore();
   });
 });

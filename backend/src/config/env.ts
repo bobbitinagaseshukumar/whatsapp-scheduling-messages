@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import { isLocalDatabaseUrl, isSupabaseDatabaseUrl } from '../database/supabaseRootCa';
 
 dotenv.config();
 
@@ -44,15 +45,6 @@ function areValidPreviousKeys(rawValue: string): boolean {
         const key = entry.slice(idx + 1).trim();
         return version.length > 0 && isValidAes256KeyEncoding(key);
       });
-  } catch {
-    return false;
-  }
-}
-
-function isLocalDatabaseUrlValue(databaseUrl: string): boolean {
-  try {
-    const host = new URL(databaseUrl).hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
   } catch {
     return false;
   }
@@ -189,7 +181,8 @@ export const envSchema = z
       }
       if (
         value.DATABASE_URL &&
-        !isLocalDatabaseUrlValue(value.DATABASE_URL) &&
+        !isLocalDatabaseUrl(value.DATABASE_URL) &&
+        !isSupabaseDatabaseUrl(value.DATABASE_URL) &&
         !value.DATABASE_SSL_CA
       ) {
         ctx.addIssue({

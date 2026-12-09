@@ -1,5 +1,5 @@
-import { Suspense, lazy } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { Suspense, lazy, useLayoutEffect } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { ProtectedRoute } from '../components/auth';
 import { ADMIN_ROUTES, AUTH_ROUTES, PUBLIC_ROUTES, USER_ROUTES } from '../constants/routes';
 import { AdminShellLayout } from '../layouts/AdminShellLayout';
@@ -105,6 +105,30 @@ const LANDING_SECTION_ROUTES: Array<{ path: string; section: string }> = [
   { path: PUBLIC_ROUTES.FAQ, section: 'faq' },
 ];
 
+const LANDING_SECTION_PATH_SET = new Set(LANDING_SECTION_ROUTES.map((route) => route.path));
+
+function ScrollToTopOnRouteChange() {
+  const { pathname, hash } = useLocation();
+
+  useLayoutEffect(() => {
+    if (hash || LANDING_SECTION_PATH_SET.has(pathname)) {
+      return;
+    }
+
+    if (typeof window.scrollTo === 'function') {
+      try {
+        window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+      } catch {
+        window.scrollTo(0, 0);
+      }
+    }
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
+  }, [pathname, hash]);
+
+  return null;
+}
+
 function RouteLoadingFallback() {
   return (
     <div className="flex min-h-[240px] items-center justify-center p-6 text-sm text-slate-500">
@@ -116,6 +140,7 @@ function RouteLoadingFallback() {
 export function AppRouter() {
   return (
     <BrowserRouter>
+      <ScrollToTopOnRouteChange />
       <Suspense fallback={<RouteLoadingFallback />}>
         <Routes>
           <Route element={<PublicShellLayout />}>
