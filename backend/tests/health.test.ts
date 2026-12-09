@@ -8,6 +8,7 @@ describe('Health endpoints', () => {
   const originalDatabaseUrl = env.DATABASE_URL;
   const originalFirebaseProjectId = env.FIREBASE_PROJECT_ID;
   const originalFirebaseWebApiKey = env.FIREBASE_WEB_API_KEY;
+  const originalFirebaseAuthDomain = env.FIREBASE_AUTH_DOMAIN;
   const originalFirebaseClientEmail = env.FIREBASE_CLIENT_EMAIL;
   const originalFirebasePrivateKey = env.FIREBASE_PRIVATE_KEY;
 
@@ -15,6 +16,7 @@ describe('Health endpoints', () => {
     (env as { DATABASE_URL?: string }).DATABASE_URL = originalDatabaseUrl;
     (env as { FIREBASE_PROJECT_ID?: string }).FIREBASE_PROJECT_ID = originalFirebaseProjectId;
     (env as { FIREBASE_WEB_API_KEY?: string }).FIREBASE_WEB_API_KEY = originalFirebaseWebApiKey;
+    (env as { FIREBASE_AUTH_DOMAIN?: string }).FIREBASE_AUTH_DOMAIN = originalFirebaseAuthDomain;
     (env as { FIREBASE_CLIENT_EMAIL?: string }).FIREBASE_CLIENT_EMAIL = originalFirebaseClientEmail;
     (env as { FIREBASE_PRIVATE_KEY?: string }).FIREBASE_PRIVATE_KEY = originalFirebasePrivateKey;
   });
@@ -51,6 +53,30 @@ describe('Health endpoints', () => {
     });
     expect(JSON.stringify(response.body)).not.toContain('SECRET-PRIVATE-KEY');
     expect(JSON.stringify(response.body)).not.toContain('iam.gserviceaccount.com');
+  });
+
+  it('GET /api/v1/health reports Firebase configured when only FIREBASE_PROJECT_ID and FIREBASE_WEB_API_KEY are set', async () => {
+    (env as { FIREBASE_PROJECT_ID?: string }).FIREBASE_PROJECT_ID = 'wataspp-scheduling';
+    (env as { FIREBASE_WEB_API_KEY?: string }).FIREBASE_WEB_API_KEY = 'AIzaWebOnlyTestKey';
+    (env as { FIREBASE_AUTH_DOMAIN?: string }).FIREBASE_AUTH_DOMAIN =
+      'wataspp-scheduling.firebaseapp.com';
+    (env as { FIREBASE_CLIENT_EMAIL?: string }).FIREBASE_CLIENT_EMAIL = undefined;
+    (env as { FIREBASE_PRIVATE_KEY?: string }).FIREBASE_PRIVATE_KEY = undefined;
+
+    const response = await request(app).get('/api/v1/health');
+
+    expect(response.status).toBe(200);
+    expect(response.body.success).toBe(true);
+    expect(response.body.data.integrations.firebase).toBe('configured');
+    expect(response.body.data.authConfig).toMatchObject({
+      firebaseConfigured: true,
+      firebaseProjectId: 'wataspp-scheduling',
+      firebaseWebConfig: {
+        apiKey: 'AIzaWebOnlyTestKey',
+        authDomain: 'wataspp-scheduling.firebaseapp.com',
+        projectId: 'wataspp-scheduling',
+      },
+    });
   });
 
   it('GET /api/v1/health/ready reports degraded (503) when DATABASE_URL is not configured', async () => {

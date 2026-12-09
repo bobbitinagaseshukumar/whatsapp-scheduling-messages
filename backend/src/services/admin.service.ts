@@ -13,6 +13,7 @@ import {
 } from '../integrations/brevo/brevoTemplates';
 import {
   defaultFirebaseAuthProvider,
+  hasFirebaseAdminSdk,
   type FirebaseAuthProvider,
 } from '../integrations/firebase/firebaseAdminClient';
 import {
@@ -295,7 +296,7 @@ export class AdminService {
       params.targetUserId,
     );
 
-    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+    if (committed.targetUser.firebaseUid && hasFirebaseAdminSdk(this.firebaseAuth)) {
       try {
         await this.firebaseAuth.updateUser(committed.targetUser.firebaseUid, { disabled: true });
         await this.firebaseAuth.revokeRefreshTokens(committed.targetUser.firebaseUid);
@@ -348,7 +349,7 @@ export class AdminService {
       params.targetUserId,
     );
 
-    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+    if (committed.targetUser.firebaseUid && hasFirebaseAdminSdk(this.firebaseAuth)) {
       try {
         await this.firebaseAuth.updateUser(committed.targetUser.firebaseUid, { disabled: false });
       } catch (error) {
@@ -606,7 +607,7 @@ export class AdminService {
       params.targetUserId,
     );
 
-    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+    if (committed.targetUser.firebaseUid && hasFirebaseAdminSdk(this.firebaseAuth)) {
       try {
         await this.firebaseAuth.updateUser(committed.targetUser.firebaseUid, { disabled: true });
         await this.firebaseAuth.revokeRefreshTokens(committed.targetUser.firebaseUid);
@@ -658,7 +659,7 @@ export class AdminService {
       params.targetUserId,
     );
 
-    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+    if (committed.targetUser.firebaseUid && hasFirebaseAdminSdk(this.firebaseAuth)) {
       const keepFirebaseDisabled =
         committed.targetUser.accountStatus === 'SUSPENDED' ||
         committed.targetUser.accountStatus === 'REJECTED';

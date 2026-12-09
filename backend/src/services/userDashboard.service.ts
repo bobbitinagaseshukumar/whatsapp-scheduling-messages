@@ -14,6 +14,7 @@ import {
 } from '../integrations/brevo/brevoTemplates';
 import {
   defaultFirebaseAuthProvider,
+  hasFirebaseAdminSdk,
   type FirebaseAuthProvider,
 } from '../integrations/firebase/firebaseAdminClient';
 import {
@@ -258,7 +259,17 @@ export class UserDashboardService {
 
     if (credentials.firebaseUid && this.firebaseAuth.isConfigured()) {
       if (this.firebaseAuth.hasPasswordVerificationSupport()) {
-        return this.firebaseAuth.verifyPasswordWithRestApi(credentials.email, currentPassword);
+        const matchesFirebase = await this.firebaseAuth.verifyPasswordWithRestApi(
+          credentials.email,
+          currentPassword,
+        );
+        if (matchesFirebase) {
+          return true;
+        }
+        if (!hasFirebaseAdminSdk(this.firebaseAuth) && credentials.passwordHash) {
+          return verifyPassword(credentials.passwordHash, currentPassword);
+        }
+        return false;
       }
 
       const nowSec = Math.floor(Date.now() / 1000);
@@ -720,7 +731,7 @@ export class UserDashboardService {
       onVerifiedBeforeCommit: async ({ firebaseUid, nextFullName }) => {
         if (
           firebaseUid &&
-          this.firebaseAuth.isConfigured() &&
+          hasFirebaseAdminSdk(this.firebaseAuth) &&
           nextFullName.trim() !== existing.fullName
         ) {
           try {
@@ -976,7 +987,7 @@ export class UserDashboardService {
       throw new ConflictError('An account with this email address already exists.');
     }
 
-    if (this.firebaseAuth.isConfigured()) {
+    if (hasFirebaseAdminSdk(this.firebaseAuth)) {
       const existingFirebase = await this.firebaseAuth.getUserByEmail(newEmail);
       if (existingFirebase && existingFirebase.uid !== credentials.firebaseUid) {
         throw new ConflictError('An account with this email address already exists.');

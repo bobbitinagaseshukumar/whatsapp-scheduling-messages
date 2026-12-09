@@ -1,7 +1,7 @@
 import { ConflictError } from '../../utils/appError';
 import { logger } from '../../utils/logger';
 import type { AuthProviderType } from '../../repositories/auth.repository';
-import type { FirebaseAuthProvider } from './firebaseAdminClient';
+import { hasFirebaseAdminSdk, type FirebaseAuthProvider } from './firebaseAdminClient';
 
 export interface SyncFirebasePasswordParams {
   firebaseAuth: FirebaseAuthProvider;
@@ -26,7 +26,7 @@ export interface SyncFirebasePasswordResult {
 export async function syncFirebaseUserPassword(
   params: SyncFirebasePasswordParams,
 ): Promise<SyncFirebasePasswordResult | undefined> {
-  if (!params.firebaseAuth.isConfigured()) {
+  if (!hasFirebaseAdminSdk(params.firebaseAuth)) {
     return undefined;
   }
 
@@ -93,7 +93,7 @@ export interface SyncFirebaseEmailResult {
 export async function syncFirebaseUserEmail(
   params: SyncFirebaseEmailParams,
 ): Promise<SyncFirebaseEmailResult | undefined> {
-  if (!params.firebaseAuth.isConfigured()) {
+  if (!hasFirebaseAdminSdk(params.firebaseAuth)) {
     return undefined;
   }
 

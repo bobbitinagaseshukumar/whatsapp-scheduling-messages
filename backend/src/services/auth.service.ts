@@ -11,6 +11,7 @@ import {
 } from '../integrations/brevo/brevoTemplates';
 import {
   defaultFirebaseAuthProvider,
+  hasFirebaseAdminSdk,
   type FirebaseAuthProvider,
   type FirebaseDecodedIdToken,
 } from '../integrations/firebase/firebaseAdminClient';
@@ -226,7 +227,7 @@ export class AuthService {
   ): Promise<{ user: AuthUserRecord | null; linkedLegacy: boolean }> {
     const byUid = await this.repository.findActiveUserByFirebaseUid?.(decoded.uid);
     if (byUid) {
-      if (byUid.emailVerified && !decoded.emailVerified && this.firebaseAuth.isConfigured()) {
+      if (byUid.emailVerified && !decoded.emailVerified && hasFirebaseAdminSdk(this.firebaseAuth)) {
         this.firebaseAuth.updateUser(decoded.uid, { emailVerified: true }).catch((error) => {
           logger.warn('Failed to reconcile Firebase emailVerified flag during login', {
             userId: byUid.id,
@@ -327,7 +328,7 @@ export class AuthService {
     plainPassword: string,
     meta: RequestMetaContext,
   ): Promise<{ user: AuthUserRecord; migrated: boolean }> {
-    if (user.firebaseUid || !this.firebaseAuth.isConfigured()) {
+    if (user.firebaseUid || !hasFirebaseAdminSdk(this.firebaseAuth)) {
       return { user, migrated: false };
     }
 
@@ -455,7 +456,7 @@ export class AuthService {
 
     if (!input.firebaseIdToken && input.password) {
       passwordHash = await hashPassword(input.password);
-      if (this.firebaseAuth.isConfigured()) {
+      if (hasFirebaseAdminSdk(this.firebaseAuth)) {
         try {
           const created = await this.firebaseAuth.createUser({
             email: targetEmail,
@@ -609,7 +610,7 @@ export class AuthService {
       mapOtpFailureToError(outcome, 'verification');
     }
 
-    if (outcome.user.firebaseUid && this.firebaseAuth.isConfigured()) {
+    if (outcome.user.firebaseUid && hasFirebaseAdminSdk(this.firebaseAuth)) {
       try {
         await this.firebaseAuth.updateUser(outcome.user.firebaseUid, { emailVerified: true });
       } catch (error) {
@@ -802,6 +803,9 @@ export class AuthService {
           user.email,
           input.password,
         );
+        if (!passwordMatches && !hasFirebaseAdminSdk(this.firebaseAuth) && user.passwordHash) {
+          passwordMatches = await verifyPassword(user.passwordHash, input.password);
+        }
       } else if (user && !user.passwordHash && env.NODE_ENV === 'production') {
         if (
           !this.firebaseAuth.isConfigured() ||

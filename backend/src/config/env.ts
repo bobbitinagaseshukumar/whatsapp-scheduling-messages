@@ -214,10 +214,11 @@ export const envSchema = z
       });
     }
 
-    const hasAnyFirebaseAdminField = Boolean(
-      value.FIREBASE_PROJECT_ID || value.FIREBASE_CLIENT_EMAIL || value.FIREBASE_PRIVATE_KEY,
+    const hasPartialServiceAccount = Boolean(
+      value.FIREBASE_CLIENT_EMAIL || value.FIREBASE_PRIVATE_KEY,
     );
-    if (hasAnyFirebaseAdminField) {
+    const hasBareProjectIdOnly = Boolean(value.FIREBASE_PROJECT_ID && !value.FIREBASE_WEB_API_KEY);
+    if (hasPartialServiceAccount || hasBareProjectIdOnly) {
       if (!value.FIREBASE_PROJECT_ID) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -342,7 +343,8 @@ export function getIntegrationReadiness(config: EnvConfig = env): PlatformReadin
         : 'not_configured',
     database: config.DATABASE_URL ? 'configured' : 'not_configured',
     firebase:
-      config.FIREBASE_PROJECT_ID && config.FIREBASE_CLIENT_EMAIL && config.FIREBASE_PRIVATE_KEY
+      config.FIREBASE_PROJECT_ID &&
+      ((config.FIREBASE_CLIENT_EMAIL && config.FIREBASE_PRIVATE_KEY) || config.FIREBASE_WEB_API_KEY)
         ? 'configured'
         : 'not_configured',
     securitySecrets:

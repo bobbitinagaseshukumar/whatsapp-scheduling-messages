@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { cert, getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
 import { env, getNormalizedFirebasePrivateKey, type EnvConfig } from '../../config/env';
@@ -29,6 +30,7 @@ export interface FirebaseUserRecordSummary {
 
 export interface FirebaseAuthProvider {
   isConfigured(): boolean;
+  hasAdminSdk?(): boolean;
   hasPasswordVerificationSupport(): boolean;
   verifyIdToken(idToken: string, checkRevoked?: boolean): Promise<FirebaseDecodedIdToken>;
   getUserByUid(uid: string): Promise<FirebaseUserRecordSummary | null>;
@@ -55,6 +57,82 @@ export interface FirebaseAuthProvider {
 }
 
 const FIREBASE_REST_TIMEOUT_MS = 8000;
+const GOOGLE_SECURETOKEN_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedGoogleCerts: {
+  certs: Record<string, string>;
+  expiresAtMs: number;
+} | null = null;
+
+export function clearGooglePublicCertsCache(): void {
+  cachedGoogleCerts = null;
+}
+
+export function hasFirebaseAdminSdk(provider: FirebaseAuthProvider): boolean {
+  return typeof provider.hasAdminSdk === 'function'
+    ? provider.hasAdminSdk()
+    : provider.isConfigured();
+}
+
+function parseCacheControlMaxAgeMs(headerValue: string | null): number {
+  if (!headerValue) return 300_000;
+  const match = /max-age=(\d+)/i.exec(headerValue);
+  const seconds = match ? Number(match[1]) : 300;
+  return Number.isFinite(seconds) ? Math.min(Math.max(seconds, 60), 3600) * 1000 : 300_000;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+  return JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as T;
+}
+
+function decodeBase64UrlBuffer(segment: string): Buffer {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+  return Buffer.from(padded, 'base64');
+}
+
+async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && cachedGoogleCerts && Date.now() < cachedGoogleCerts.expiresAtMs) {
+    return cachedGoogleCerts.certs;
+  }
+
+  const response = await withTransientRetry(
+    async () => {
+      const res = await fetch(GOOGLE_SECURETOKEN_CERTS_URL, {
+        method: 'GET',
+        signal: AbortSignal.timeout(FIREBASE_REST_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        const err = new Error(
+          `Failed loading Google SecureToken certs (${res.status})`,
+        ) as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = res.status;
+        throw err;
+      }
+      const certs = (await res.json()) as Record<string, string>;
+      return {
+        certs,
+        expiresAtMs: Date.now() + parseCacheControlMaxAgeMs(res.headers.get('cache-control')),
+      };
+    },
+    {
+      maxAttempts: 2,
+      baseDelayMs: 150,
+      isRetryable: (err) => {
+        const status = (err as { statusCode?: number }).statusCode;
+        return !status || status === 429 || status >= 500;
+      },
+    },
+  );
+
+  cachedGoogleCerts = response;
+  return response.certs;
+}
 
 function extractFirebaseCode(error: unknown): string {
   if (!error || typeof error !== 'object') return '';
@@ -108,11 +186,17 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
     this.retryDelayMs = options?.retryDelayMs ?? 150;
   }
 
-  isConfigured(): boolean {
+  hasAdminSdk(): boolean {
     return Boolean(
       this.config.FIREBASE_PROJECT_ID &&
       this.config.FIREBASE_CLIENT_EMAIL &&
       getNormalizedFirebasePrivateKey(this.config),
+    );
+  }
+
+  isConfigured(): boolean {
+    return Boolean(
+      this.hasAdminSdk() || (this.config.FIREBASE_PROJECT_ID && this.config.FIREBASE_WEB_API_KEY),
     );
   }
 
@@ -121,7 +205,7 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
   }
 
   private getAuthInstance(): Auth {
-    if (!this.isConfigured()) {
+    if (!this.hasAdminSdk()) {
       throw new IntegrationNotConfiguredError('Firebase Authentication (Admin SDK)');
     }
 
@@ -148,7 +232,181 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
     return getAuth(this.cachedApp ?? getApp());
   }
 
+  private async verifyIdTokenWithWebConfig(
+    idToken: string,
+    checkRevoked = true,
+  ): Promise<FirebaseDecodedIdToken> {
+    const projectId = this.config.FIREBASE_PROJECT_ID;
+    const webApiKey = this.config.FIREBASE_WEB_API_KEY;
+    if (!projectId || !webApiKey) {
+      throw new IntegrationNotConfiguredError('Firebase Authentication');
+    }
+
+    const parts = idToken.split('.');
+    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+
+    let header: { alg?: unknown; kid?: unknown };
+    let payload: {
+      aud?: unknown;
+      iss?: unknown;
+      sub?: unknown;
+      exp?: unknown;
+      iat?: unknown;
+      auth_time?: unknown;
+      email?: unknown;
+      email_verified?: unknown;
+      name?: unknown;
+    };
+    try {
+      header = decodeBase64UrlJson(parts[0]);
+      payload = decodeBase64UrlJson(parts[1]);
+    } catch {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid.trim()) {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+    if (
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      typeof payload.sub !== 'string' ||
+      payload.sub.length === 0 ||
+      payload.sub.length > 128
+    ) {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+      throw new UnauthorizedError('Authentication token has expired. Please sign in again.');
+    }
+    if (
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300 ||
+      typeof payload.auth_time !== 'number' ||
+      payload.auth_time > nowSec + 300
+    ) {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+
+    let certs = await fetchGooglePublicCerts(false);
+    let certPem = certs[header.kid];
+    if (!certPem) {
+      certs = await fetchGooglePublicCerts(true);
+      certPem = certs[header.kid];
+    }
+    if (!certPem) {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+
+    const signatureValid = crypto
+      .createVerify('RSA-SHA256')
+      .update(`${parts[0]}.${parts[1]}`)
+      .end()
+      .verify(certPem, decodeBase64UrlBuffer(parts[2]));
+    if (!signatureValid) {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+
+    // Confirm live account status, emailVerified, and validSince revocation via Identity Toolkit lookup
+    const lookupUrl = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(webApiKey)}`;
+    const lookupData = await withTransientRetry(
+      async () => {
+        const res = await fetch(lookupUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken }),
+          signal: AbortSignal.timeout(FIREBASE_REST_TIMEOUT_MS),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          error?: { message?: string };
+          users?: Array<{
+            localId?: string;
+            email?: string;
+            emailVerified?: boolean;
+            displayName?: string;
+            disabled?: boolean;
+            validSince?: string;
+          }>;
+        };
+        if (!res.ok) {
+          const msg = body.error?.message ?? '';
+          if (msg === 'USER_DISABLED') {
+            throw new AppError({
+              statusCode: 403,
+              code: 'ACCOUNT_DISABLED',
+              message: 'This authentication account has been disabled.',
+            });
+          }
+          if (msg === 'INVALID_ID_TOKEN' || msg === 'TOKEN_EXPIRED' || msg === 'USER_NOT_FOUND') {
+            throw new UnauthorizedError('Invalid Firebase authentication token.');
+          }
+          const err = new Error(
+            `Firebase accounts:lookup failed (${res.status}): ${msg}`,
+          ) as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = res.status;
+          throw err;
+        }
+        return body;
+      },
+      {
+        maxAttempts: 2,
+        baseDelayMs: this.retryDelayMs,
+        isRetryable: (err) => {
+          if (err instanceof AppError) return false;
+          const status = (err as { statusCode?: number }).statusCode;
+          return !status || status === 429 || status >= 500;
+        },
+      },
+    );
+
+    const fbUser = lookupData.users?.[0];
+    if (!fbUser || (fbUser.localId && fbUser.localId !== payload.sub)) {
+      throw new UnauthorizedError('Invalid Firebase authentication token.');
+    }
+    if (fbUser.disabled) {
+      throw new AppError({
+        statusCode: 403,
+        code: 'ACCOUNT_DISABLED',
+        message: 'This authentication account has been disabled.',
+      });
+    }
+
+    const validSinceSec = fbUser.validSince ? Number(fbUser.validSince) : NaN;
+    if (checkRevoked && Number.isFinite(validSinceSec) && payload.auth_time < validSinceSec) {
+      throw new UnauthorizedError('Your session has been revoked. Please sign in again.');
+    }
+
+    const email = (fbUser.email ?? (typeof payload.email === 'string' ? payload.email : ''))
+      .trim()
+      .toLowerCase();
+    if (!email) {
+      throw new UnauthorizedError('Firebase ID token does not include an email claim.');
+    }
+
+    return {
+      uid: payload.sub,
+      email,
+      emailVerified: Boolean(fbUser.emailVerified ?? payload.email_verified),
+      name:
+        typeof fbUser.displayName === 'string' && fbUser.displayName.trim()
+          ? fbUser.displayName
+          : typeof payload.name === 'string'
+            ? payload.name
+            : undefined,
+      authTimeSeconds: payload.auth_time,
+    };
+  }
+
   async verifyIdToken(idToken: string, checkRevoked = true): Promise<FirebaseDecodedIdToken> {
+    if (!this.hasAdminSdk()) {
+      return this.verifyIdTokenWithWebConfig(idToken, checkRevoked);
+    }
+
     const auth = this.getAuthInstance();
     try {
       const decoded = await withTransientRetry(() => auth.verifyIdToken(idToken, checkRevoked), {
