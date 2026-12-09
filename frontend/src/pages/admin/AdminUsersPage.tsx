@@ -1,4 +1,4 @@
-import { Eye, Search, Trash2 } from 'lucide-react';
+import { Archive, Eye, Search } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AccountStatusBadge, ConfirmAdminActionModal, PaginationBar } from '../../components/admin';
@@ -14,8 +14,9 @@ import {
   type TableColumn,
 } from '../../components/common';
 import { ADMIN_ROUTES } from '../../constants/routes';
-import { useAdminUsers, useDeleteUserMutation } from '../../hooks/useAdmin';
+import { useAdminUsers, useArchiveUserMutation } from '../../hooks/useAdmin';
 import { useAuth } from '../../hooks/useAuth';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import type { AdminUserListItem } from '../../types/admin';
 import type { AccountStatus } from '../../types/common';
@@ -34,16 +35,17 @@ export function AdminUsersPage() {
 
   const { user: currentAdmin } = useAuth();
   const [searchInput, setSearchInput] = useState('');
+  const debouncedSearch = useDebouncedValue(searchInput, 250);
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
-  const [deleteTarget, setDeleteTarget] = useState<AdminUserListItem | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<AdminUserListItem | null>(null);
 
-  const deleteUserMutation = useDeleteUserMutation();
+  const archiveUserMutation = useArchiveUserMutation();
 
   const usersQuery = useAdminUsers({
     status: initialStatus,
-    search: searchInput.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
     sortBy,
     page,
     pageSize,
@@ -120,7 +122,7 @@ export function AdminUsersPage() {
       key: 'actions',
       header: 'Actions',
       render: (row) => {
-        const canDelete =
+        const canArchive =
           row.id !== currentAdmin?.id &&
           row.accountStatus !== 'APPROVED' &&
           row.role !== 'SUPER_ADMIN';
@@ -133,15 +135,15 @@ export function AdminUsersPage() {
               <Eye className="h-3.5 w-3.5" />
               <span>View</span>
             </Link>
-            {canDelete && (
+            {canArchive && (
               <Button
                 type="button"
                 variant="danger"
                 size="sm"
-                leftIcon={<Trash2 className="h-3.5 w-3.5" />}
-                onClick={() => setDeleteTarget(row)}
+                leftIcon={<Archive className="h-3.5 w-3.5" />}
+                onClick={() => setArchiveTarget(row)}
               >
-                Delete
+                Archive
               </Button>
             )}
           </div>
@@ -255,17 +257,21 @@ export function AdminUsersPage() {
         </>
       )}
 
-      {deleteTarget && (
+      {archiveTarget && (
         <ConfirmAdminActionModal
           isOpen
-          mode="delete_user"
-          targetName={deleteTarget.fullName}
-          targetEmail={deleteTarget.email}
-          isSubmitting={deleteUserMutation.isPending}
-          onClose={() => setDeleteTarget(null)}
-          onConfirm={async () => {
-            await deleteUserMutation.mutateAsync(deleteTarget.id);
-            setDeleteTarget(null);
+          mode="archive_user"
+          targetName={archiveTarget.fullName}
+          targetEmail={archiveTarget.email}
+          isSubmitting={archiveUserMutation.isPending}
+          onClose={() => setArchiveTarget(null)}
+          onConfirm={async (payload) => {
+            await archiveUserMutation.mutateAsync({
+              userId: archiveTarget.id,
+              reason: payload.reason,
+              internalNote: payload.internalNote,
+            });
+            setArchiveTarget(null);
           }}
         />
       )}

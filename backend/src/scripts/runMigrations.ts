@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Pool, type PoolClient } from 'pg';
 import '../config/env';
-import { buildPgPoolSslConfig } from '../database/pgPool';
+import { buildPgPoolSslConfig, withPgTransientRetry } from '../database/pgPool';
 
 const MIGRATIONS_ADVISORY_LOCK_KEY = 88421007;
 const MIGRATION_FILE_PATTERN = /^(\d{4})_[a-z0-9_]+\.sql$/i;
@@ -23,7 +23,7 @@ export interface AppliedMigrationRecord {
   appliedAt: Date;
 }
 
-export type MigrationExecutionStatus = 'applied' | 'skipped';
+export type MigrationExecutionStatus = 'applied' | 'skipped' | 'pending';
 
 export interface MigrationStepResult {
   version: string;
@@ -517,6 +517,133 @@ export async function verifyMigrationObjectsInTx(
       ];
     }
 
+    case '0012': {
+      const tables = [
+        'message_status_history',
+        'profile_change_otps',
+        'inbound_whatsapp_messages',
+        'in_app_notifications',
+      ];
+      const tblRes = await client.query<{
+        tablename: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname AS tablename, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])`,
+        [tables],
+      );
+      if (
+        tblRes.rows.length !== tables.length ||
+        tblRes.rows.some((r) => !r.relrowsecurity || !r.relforcerowsecurity)
+      ) {
+        throw new Error(
+          'Migration 0012 verification failed: missing table or FORCE ROW LEVEL SECURITY not enabled.',
+        );
+      }
+
+      await assertTrue(
+        client,
+        `SELECT (
+          EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'scheduled_messages' AND column_name = 'archived_at')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'user_profiles' AND column_name = 'phone_verified')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'email_delivery_logs' AND column_name = 'dedupe_key')
+          AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'uidx_email_delivery_logs_dedupe_key')
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'scheduled_messages' AND t.tgname = 'trg_scheduled_messages_no_delete' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'message_delivery_attempts' AND t.tgname = 'trg_message_delivery_attempts_no_delete' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'message_status_history' AND t.tgname = 'trg_message_status_history_immutable' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM information_schema.referential_constraints WHERE constraint_schema = 'public' AND constraint_name = 'scheduled_messages_user_id_fkey' AND delete_rule = 'RESTRICT')
+        ) AS ok`,
+        'Migration 0012 verification failed: missing permanent retention columns, triggers, indexes, or RESTRICT foreign keys.',
+      );
+
+      return [
+        ...tables.map((t) => `table:${t}`),
+        'trigger:trg_scheduled_messages_no_delete',
+        'trigger:trg_message_delivery_attempts_no_delete',
+        'trigger:trg_message_status_history_immutable',
+        'index:uidx_email_delivery_logs_dedupe_key',
+      ];
+    }
+
+    case '0013': {
+      await assertTrue(
+        client,
+        `SELECT (
+          EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'archived_at')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'archived_by')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'archive_reason')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'whatsapp_connections' AND column_name = 'archived_at')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'email_delivery_logs' AND column_name = 'updated_at')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'message_status_history' AND column_name = 'event_source')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'message_status_history' AND column_name = 'provider_message_id')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'message_status_history' AND column_name = 'event_timestamp')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'message_status_history' AND column_name = 'sanitized_event_data')
+          AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_users_archived_at')
+          AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_contacts_user_archived_at')
+          AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_scheduled_messages_archived_at')
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'users' AND t.tgname = 'trg_users_no_delete' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'contacts' AND t.tgname = 'trg_contacts_no_delete' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'message_campaigns' AND t.tgname = 'trg_message_campaigns_no_delete' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'message_status_history' AND t.tgname = 'trg_message_status_history_sync_fields' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM information_schema.referential_constraints WHERE constraint_schema = 'public' AND constraint_name = 'scheduled_messages_contact_id_fkey' AND delete_rule = 'RESTRICT')
+          AND EXISTS (SELECT 1 FROM information_schema.referential_constraints WHERE constraint_schema = 'public' AND constraint_name = 'whatsapp_connections_user_id_fkey' AND delete_rule = 'RESTRICT')
+          AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'scheduler_internal' AND p.proname = 'trigger_edge_dispatcher')
+        ) AS ok`,
+        'Migration 0013 verification failed: missing archiving columns, archive indexes, permanent delete triggers, status history sync trigger, RESTRICT foreign keys, or hardened trigger_edge_dispatcher.',
+      );
+
+      return [
+        'col:users.archived_at',
+        'col:whatsapp_connections.archived_at',
+        'col:message_status_history.event_source',
+        'index:idx_users_archived_at',
+        'trigger:trg_users_no_delete',
+        'trigger:trg_contacts_no_delete',
+        'trigger:trg_message_campaigns_no_delete',
+        'trigger:trg_message_status_history_sync_fields',
+        'function:scheduler_internal.trigger_edge_dispatcher',
+      ];
+    }
+
+    case '0014': {
+      const tables = ['api_rate_limit_buckets', 'processed_webhook_events', 'email_outbox_jobs'];
+      const tblRes = await client.query<{
+        tablename: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname AS tablename, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])`,
+        [tables],
+      );
+      if (
+        tblRes.rows.length !== tables.length ||
+        tblRes.rows.some((r) => !r.relrowsecurity || !r.relforcerowsecurity)
+      ) {
+        throw new Error(
+          'Migration 0014 verification failed: missing security/outbox table or FORCE ROW LEVEL SECURITY.',
+        );
+      }
+
+      await assertTrue(
+        client,
+        `SELECT (
+          EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'email_outbox_jobs' AND t.tgname = 'trg_email_outbox_jobs_updated_at' AND NOT t.tgisinternal)
+          AND EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'api_rate_limit_buckets' AND policyname = 'api_rate_limit_buckets_deny_client')
+          AND EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'processed_webhook_events' AND policyname = 'processed_webhook_events_deny_client')
+          AND EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'email_outbox_jobs' AND policyname = 'email_outbox_jobs_deny_client')
+        ) AS ok`,
+        'Migration 0014 verification failed: missing updated_at trigger or deny-client RLS policies.',
+      );
+
+      return tables.map((t) => `table:${t}`);
+    }
+
     default:
       return [];
   }
@@ -553,10 +680,17 @@ export async function executeMigrationsWithPool(
   const files = discoverMigrationFiles(options.migrationsDir);
   validateMigrationFilesSafety(files);
 
-  const client = await options.clientPool.connect();
+  const client = await withPgTransientRetry(
+    () => options.clientPool.connect(),
+    'migration runner connect',
+  );
   try {
-    const infoRes = await client.query<{ db: string; usr: string }>(
-      'SELECT current_database() AS db, current_user AS usr',
+    const infoRes = await withPgTransientRetry(
+      () =>
+        client.query<{ db: string; usr: string }>(
+          'SELECT current_database() AS db, current_user AS usr',
+        ),
+      'migration metadata check',
     );
     const databaseName = infoRes.rows[0]?.db ?? 'unknown';
     const databaseUser = infoRes.rows[0]?.usr ?? 'unknown';
@@ -629,7 +763,7 @@ export async function executeMigrationsWithPool(
           steps.push({
             version: file.version,
             filename: file.filename,
-            status: 'skipped',
+            status: 'pending',
             executionMs: 0,
             verifiedObjects: [],
           });
@@ -773,7 +907,10 @@ async function main(): Promise<void> {
   });
 
   try {
-    const summary = await executeMigrationsWithPool({ clientPool: pool, dryRunStatusOnly });
+    const summary = await withPgTransientRetry(
+      () => executeMigrationsWithPool({ clientPool: pool, dryRunStatusOnly }),
+      dryRunStatusOnly ? 'migration status query' : 'migration execution',
+    );
     console.log(
       JSON.stringify(
         {

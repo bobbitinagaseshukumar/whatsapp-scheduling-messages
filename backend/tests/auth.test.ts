@@ -29,7 +29,7 @@ import type {
 import { AdminService } from '../src/services/admin.service';
 import { AuthService } from '../src/services/auth.service';
 import { ACCOUNT_STATUSES } from '../src/types/accountStatus';
-import { ConflictError, UnauthorizedError } from '../src/utils/appError';
+import { AppError, ConflictError, UnauthorizedError } from '../src/utils/appError';
 import { hashPassword } from '../src/utils/crypto';
 
 class InMemoryAuthRepository implements AuthRepository {
@@ -113,6 +113,27 @@ class InMemoryAuthRepository implements AuthRepository {
       createdAt: new Date(),
     };
     this.users.push(user);
+    return user;
+  }
+
+  async markEmailVerifiedPendingApproval(params: {
+    userId: string;
+    firebaseUid?: string | null;
+  }): Promise<AuthUserRecord | null> {
+    const user = this.users.find((u) => u.id === params.userId && !u.deletedAt);
+    if (!user) return null;
+
+    const wasUnverified =
+      !user.emailVerified && user.accountStatus === ACCOUNT_STATUSES.EMAIL_VERIFICATION_PENDING;
+    user.emailVerified = true;
+    user.emailVerifiedAt = user.emailVerifiedAt ?? new Date();
+    if (user.accountStatus === ACCOUNT_STATUSES.EMAIL_VERIFICATION_PENDING) {
+      user.accountStatus = ACCOUNT_STATUSES.PENDING_APPROVAL;
+    }
+    if (params.firebaseUid && (!user.firebaseUid || wasUnverified)) {
+      user.firebaseUid = params.firebaseUid;
+      user.authProvider = user.passwordHash ? 'HYBRID' : 'FIREBASE';
+    }
     return user;
   }
 
@@ -553,6 +574,13 @@ class MockFirebaseAuthProvider implements FirebaseAuthProvider {
       throw new UnauthorizedError('Invalid Firebase authentication token.');
     }
     const fbUser = this.users.get(decoded.uid);
+    if (fbUser?.disabled) {
+      throw new AppError({
+        statusCode: 403,
+        code: 'ACCOUNT_DISABLED',
+        message: 'This authentication account has been disabled.',
+      });
+    }
     if (fbUser?.revoked) {
       throw new UnauthorizedError('Your session has been revoked. Please sign in again.');
     }
@@ -1331,6 +1359,172 @@ describe('Firebase Auth + Brevo OTP Integration & Distributed Recovery (Prompt 1
     const meRes = await agent.get('/api/v1/auth/me');
     expect(meRes.status).toBe(200);
     expect(meRes.body.data.user.email).toBe('google.user@example.com');
+  });
+
+  it('transitions unverified email signup to PENDING_APPROVAL via verified Google login without creating duplicates', async () => {
+    const firebaseAuth = new MockFirebaseAuthProvider();
+    const { app, repository } = createAuthTestHarness({ firebaseAuth });
+
+    const regRes = await request(app).post('/api/v1/auth/register').send({
+      fullName: 'Pending Verification User',
+      email: 'pending.google.merge@example.com',
+      password: VALID_PASSWORD,
+      confirmPassword: VALID_PASSWORD,
+      acceptTerms: true,
+    });
+    expect(regRes.status).toBe(201);
+    expect(repository.users).toHaveLength(1);
+    expect(repository.users[0]!.accountStatus).toBe(ACCOUNT_STATUSES.EMAIL_VERIFICATION_PENDING);
+
+    firebaseAuth.issueToken('google-merge-token-12345', {
+      uid: 'fb-google-merge-uid',
+      email: 'pending.google.merge@example.com',
+      emailVerified: true,
+      name: 'Pending Verification User',
+    });
+
+    const googleRes = await request(app).post('/api/v1/auth/google').send({
+      firebaseIdToken: 'google-merge-token-12345',
+    });
+    expect(googleRes.status).toBe(201);
+    expect(googleRes.body.data.pendingApproval).toBe(true);
+    expect(googleRes.body.data.accountStatus).toBe(ACCOUNT_STATUSES.PENDING_APPROVAL);
+    expect(repository.users).toHaveLength(1);
+    expect(repository.users[0]!.emailVerified).toBe(true);
+  });
+
+  it('blocks Firebase Bearer admin bypass before OTP, blocks suspended/disabled/rejected accounts, and revokes session on logout', async () => {
+    const firebaseAuth = new MockFirebaseAuthProvider();
+    const { app, repository, emailSender } = createAuthTestHarness({ firebaseAuth });
+
+    const adminUid = 'fb-admin-bearer-test';
+    firebaseAuth.users.set(adminUid, {
+      uid: adminUid,
+      email: 'super.bearer@example.com',
+      emailVerified: true,
+      displayName: 'Super Admin',
+      disabled: false,
+      password: VALID_PASSWORD,
+    });
+    firebaseAuth.issueToken('admin-firebase-bearer-token-1', {
+      uid: adminUid,
+      email: 'super.bearer@example.com',
+      emailVerified: true,
+      name: 'Super Admin',
+    });
+
+    repository.users.push({
+      id: crypto.randomUUID(),
+      email: 'super.bearer@example.com',
+      passwordHash: null,
+      firebaseUid: adminUid,
+      authProvider: 'FIREBASE',
+      fullName: 'Super Admin',
+      role: 'SUPER_ADMIN',
+      accountStatus: ACCOUNT_STATUSES.APPROVED,
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      lastLoginAt: null,
+      deletedAt: null,
+      createdAt: new Date(),
+    });
+
+    // Firebase Bearer token alone cannot bypass Admin Email OTP
+    const preOtpMe = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', 'Bearer admin-firebase-bearer-token-1');
+    expect(preOtpMe.status).toBe(401);
+
+    const preOtpAdminStats = await request(app)
+      .get('/api/v1/admin/dashboard/stats')
+      .set('Authorization', 'Bearer admin-firebase-bearer-token-1');
+    expect(preOtpAdminStats.status).toBe(401);
+
+    // Completing Google + Admin OTP establishes session & /auth/me works
+    const agent = request.agent(app);
+    const challengeRes = await agent.post('/api/v1/admin/auth/google').send({
+      firebaseIdToken: 'admin-firebase-bearer-token-1',
+    });
+    expect(challengeRes.status).toBe(200);
+    expect(challengeRes.body.data.otpRequired).toBe(true);
+
+    const otp = [...emailSender.sentEmails]
+      .reverse()
+      .find((m) => m.category === 'ADMIN_LOGIN_OTP')?.extractedOtp;
+    expect(otp).toBeTruthy();
+    const verifyRes = await agent.post('/api/v1/admin/auth/verify-login-otp').send({
+      challengeToken: challengeRes.body.data.challengeToken,
+      otp,
+    });
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body.data.authenticated).toBe(true);
+
+    const postOtpMe = await agent
+      .get('/api/v1/auth/me')
+      .set('Authorization', 'Bearer admin-firebase-bearer-token-1');
+    expect(postOtpMe.status).toBe(200);
+    expect(postOtpMe.body.data.user.role).toBe('SUPER_ADMIN');
+
+    // Logout revokes cookie session
+    const logoutRes = await agent
+      .post('/api/v1/auth/logout')
+      .set('X-CSRF-Token', verifyRes.body.data.csrfToken);
+    expect(logoutRes.status).toBe(200);
+    expect((await agent.get('/api/v1/auth/me')).status).toBe(401);
+
+    // Suspended user & disabled Firebase user are blocked cleanly (403) across Bearer & login
+    const standardUid = 'fb-standard-user-disabled';
+    firebaseAuth.users.set(standardUid, {
+      uid: standardUid,
+      email: 'blocked.user@example.com',
+      emailVerified: true,
+      displayName: 'Blocked User',
+      disabled: false,
+      password: VALID_PASSWORD,
+    });
+    firebaseAuth.issueToken('blocked-user-token-12345', {
+      uid: standardUid,
+      email: 'blocked.user@example.com',
+      emailVerified: true,
+      name: 'Blocked User',
+    });
+    repository.users.push({
+      id: crypto.randomUUID(),
+      email: 'blocked.user@example.com',
+      passwordHash: null,
+      firebaseUid: standardUid,
+      authProvider: 'FIREBASE',
+      fullName: 'Blocked User',
+      role: 'USER',
+      accountStatus: ACCOUNT_STATUSES.SUSPENDED,
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      lastLoginAt: null,
+      deletedAt: null,
+      createdAt: new Date(),
+    });
+
+    expect(
+      (
+        await request(app)
+          .get('/api/v1/auth/me')
+          .set('Authorization', 'Bearer blocked-user-token-12345')
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request(app)
+          .post('/api/v1/auth/google')
+          .send({ firebaseIdToken: 'blocked-user-token-12345' })
+      ).status,
+    ).toBe(403);
+
+    firebaseAuth.users.get(standardUid)!.disabled = true;
+    const disabledRes = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ firebaseIdToken: 'blocked-user-token-12345' });
+    expect(disabledRes.status).toBe(403);
+    expect(disabledRes.body.error.code).toBe('ACCOUNT_DISABLED');
   });
 });
 

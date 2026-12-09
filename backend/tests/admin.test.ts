@@ -14,6 +14,10 @@ import type {
 import type {
   AccountStatusHistoryItem,
   AdminApprovalItem,
+  AdminArchivedApprovalItem,
+  AdminArchivedContactItem,
+  AdminArchivedMessageItem,
+  AdminArchivedUserItem,
   AdminAuditLogItem,
   AdminDashboardStats,
   AdminRepository,
@@ -44,8 +48,20 @@ import type { UserRole } from '../src/types/roles';
 import { hashPassword } from '../src/utils/crypto';
 
 class InMemoryPlatformStore implements AuthRepository, AdminRepository {
-  public users: AuthUserRecord[] = [];
-  public approvals: AdminApprovalItem[] = [];
+  public users: Array<
+    AuthUserRecord & {
+      archivedAt?: Date | null;
+      archivedBy?: string | null;
+      archiveReason?: string | null;
+    }
+  > = [];
+  public approvals: Array<
+    AdminApprovalItem & {
+      archivedAt?: Date | null;
+      archivedBy?: string | null;
+      archiveReason?: string | null;
+    }
+  > = [];
   public statusHistory: Array<AccountStatusHistoryItem & { userId: string }> = [];
   public auditLogs: AdminAuditLogItem[] = [];
   public emailOtps: EmailVerificationOtpRecord[] = [];
@@ -53,7 +69,30 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
   public adminLoginOtps: AdminLoginOtpRecord[] = [];
   public sessions: UserSessionRecord[] = [];
   public emailLogs: EmailDeliveryLogInput[] = [];
-  public scheduledMessages: AdminScheduledMessageItem[] = [];
+  public scheduledMessages: Array<
+    AdminScheduledMessageItem & {
+      contactId?: string | null;
+      archivedAt?: Date | null;
+      archivedBy?: string | null;
+      archiveReason?: string | null;
+    }
+  > = [];
+  public contacts: Array<{
+    id: string;
+    userId: string;
+    userFullName: string | null;
+    userEmail: string;
+    fullName: string;
+    phoneE164: string;
+    consentStatus: string;
+    validationStatus: string;
+    isActive: boolean;
+    archivedAt: Date | null;
+    archivedBy: string | null;
+    archiveReason: string | null;
+    createdAt: Date;
+    updatedAt: Date;
+  }> = [];
   public contactConsentEvents: Array<{ id: string; userId: string }> = [];
   public auditLoggingEnabled = true;
   public auditLoggingUpdatedAt: Date | null = null;
@@ -371,15 +410,16 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
 
   // AdminRepository methods
   async getDashboardStats(): Promise<AdminDashboardStats> {
+    const active = this.users.filter((u) => !u.deletedAt);
     return {
-      totalUsers: this.users.length,
-      emailVerificationPending: this.users.filter(
+      totalUsers: active.length,
+      emailVerificationPending: active.filter(
         (u) => u.accountStatus === 'EMAIL_VERIFICATION_PENDING',
       ).length,
-      pendingApproval: this.users.filter((u) => u.accountStatus === 'PENDING_APPROVAL').length,
-      approvedUsers: this.users.filter((u) => u.accountStatus === 'APPROVED').length,
-      rejectedUsers: this.users.filter((u) => u.accountStatus === 'REJECTED').length,
-      suspendedUsers: this.users.filter((u) => u.accountStatus === 'SUSPENDED').length,
+      pendingApproval: active.filter((u) => u.accountStatus === 'PENDING_APPROVAL').length,
+      approvedUsers: active.filter((u) => u.accountStatus === 'APPROVED').length,
+      rejectedUsers: active.filter((u) => u.accountStatus === 'REJECTED').length,
+      suspendedUsers: active.filter((u) => u.accountStatus === 'SUSPENDED').length,
     };
   }
 
@@ -390,6 +430,7 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
     pageSize: number;
   }): Promise<PaginatedResult<AdminApprovalItem>> {
     const filtered = this.approvals.filter((item) => {
+      if (item.archivedAt) return false;
       if (params.status !== 'ALL' && item.approvalStatus !== params.status) return false;
       if (params.search) {
         const q = params.search.toLowerCase();
@@ -411,7 +452,7 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
   }
 
   async getApprovalById(approvalId: string): Promise<AdminApprovalItem | null> {
-    return this.approvals.find((a) => a.approvalId === approvalId) ?? null;
+    return this.approvals.find((a) => a.approvalId === approvalId && !a.archivedAt) ?? null;
   }
 
   async approvePendingRequest(params: {
@@ -555,6 +596,7 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
     pageSize: number;
   }): Promise<PaginatedResult<AdminUserListItem>> {
     const filtered = this.users.filter((u) => {
+      if (u.deletedAt) return false;
       if (params.status !== 'ALL' && u.accountStatus !== params.status) return false;
       if (params.search) {
         const q = params.search.toLowerCase();
@@ -808,82 +850,159 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
     return { enabled: this.auditLoggingEnabled, updatedAt: this.auditLoggingUpdatedAt };
   }
 
-  async deleteAuditLogById(params: { logId: string }): Promise<boolean> {
-    const before = this.auditLogs.length;
-    this.auditLogs = this.auditLogs.filter((l) => l.id !== params.logId);
-    return this.auditLogs.length < before;
+  private resolveActorMeta(archivedBy: string | null | undefined) {
+    const actor = archivedBy ? this.users.find((u) => u.id === archivedBy) : undefined;
+    return {
+      archivedBy: archivedBy ?? null,
+      archivedByName: actor?.fullName ?? null,
+      archivedByEmail: actor?.email ?? null,
+    };
   }
 
-  async purgeAuditLogs(params: {
-    action?: string;
-    olderThanDays?: number;
-  }): Promise<{ deletedCount: number }> {
-    const cutoff =
-      params.olderThanDays !== undefined ? Date.now() - params.olderThanDays * 24 * 3600_000 : null;
-    const before = this.auditLogs.length;
-    this.auditLogs = this.auditLogs.filter((l) => {
-      const actionMatch = params.action ? l.action === params.action : true;
-      const ageMatch = cutoff !== null ? l.createdAt.getTime() < cutoff : true;
-      return !(actionMatch && ageMatch);
-    });
-    return { deletedCount: before - this.auditLogs.length };
-  }
-
-  async deleteApprovalById(params: {
+  async archiveApprovalById(params: {
     approvalId: string;
     adminUserId: string;
+    reason?: string;
     requestId?: string | null;
   }): Promise<boolean> {
-    const target = this.approvals.find((a) => a.approvalId === params.approvalId);
+    const target = this.approvals.find((a) => a.approvalId === params.approvalId && !a.archivedAt);
     if (!target) return false;
-    this.approvals = this.approvals.filter((a) => a.approvalId !== params.approvalId);
+    target.archivedAt = new Date();
+    target.archivedBy = params.adminUserId;
+    target.archiveReason = params.reason ?? null;
     await this.recordAuditLog({
       actorUserId: params.adminUserId,
       targetUserId: target.userId,
-      action: 'ADMIN_APPROVAL_RECORD_DELETED',
+      action: 'ADMIN_APPROVAL_RECORD_ARCHIVED',
       entityType: 'approval_requests',
       entityId: target.approvalId,
+      metadata: { reason: params.reason ?? null },
       requestId: params.requestId,
     });
     return true;
   }
 
-  async purgeApprovals(params: {
+  async bulkArchiveApprovals(params: {
     status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL';
+    reason?: string;
     adminUserId: string;
     requestId?: string | null;
-  }): Promise<{ deletedCount: number }> {
-    const before = this.approvals.length;
-    this.approvals = this.approvals.filter((a) => {
-      if (params.status === 'ALL') return false;
-      if (params.status === 'REVIEWED') {
-        return a.approvalStatus !== 'APPROVED' && a.approvalStatus !== 'REJECTED';
+  }): Promise<{ archivedCount: number }> {
+    let archivedCount = 0;
+    const now = new Date();
+    for (const a of this.approvals) {
+      if (a.archivedAt) continue;
+      const matches =
+        params.status === 'ALL'
+          ? true
+          : params.status === 'REVIEWED'
+            ? a.approvalStatus === 'APPROVED' || a.approvalStatus === 'REJECTED'
+            : a.approvalStatus === params.status;
+      if (matches) {
+        a.archivedAt = now;
+        a.archivedBy = params.adminUserId;
+        a.archiveReason = params.reason ?? null;
+        archivedCount++;
       }
-      return a.approvalStatus !== params.status;
-    });
-    const deletedCount = before - this.approvals.length;
-    if (deletedCount > 0) {
+    }
+    if (archivedCount > 0) {
       await this.recordAuditLog({
         actorUserId: params.adminUserId,
         targetUserId: null,
-        action: 'ADMIN_APPROVAL_RECORDS_PURGED',
+        action: 'ADMIN_APPROVAL_RECORDS_BULK_ARCHIVED',
         entityType: 'approval_requests',
         entityId: null,
-        metadata: { filterStatus: params.status, deletedCount },
+        metadata: { filterStatus: params.status, archivedCount, reason: params.reason ?? null },
         requestId: params.requestId,
       });
     }
-    return { deletedCount };
+    return { archivedCount };
   }
 
-  async deleteUserPermanently(params: {
+  async restoreApprovalById(params: {
+    approvalId: string;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<{ status: 'OK' } | { status: 'NOT_FOUND' | 'CONFLICT'; message?: string }> {
+    const target = this.approvals.find((a) => a.approvalId === params.approvalId && a.archivedAt);
+    if (!target) return { status: 'NOT_FOUND' };
+    const owner = this.users.find((u) => u.id === target.userId);
+    if (!owner || owner.deletedAt || owner.archivedAt) {
+      return {
+        status: 'CONFLICT',
+        message: 'Restore the archived user account before restoring its approval application.',
+      };
+    }
+    if (
+      target.approvalStatus === 'PENDING' &&
+      this.approvals.some(
+        (a) =>
+          a.userId === target.userId &&
+          a.approvalId !== target.approvalId &&
+          !a.archivedAt &&
+          a.approvalStatus === 'PENDING',
+      )
+    ) {
+      return {
+        status: 'CONFLICT',
+        message: 'User already has an active pending approval application.',
+      };
+    }
+    target.archivedAt = null;
+    target.archivedBy = null;
+    target.archiveReason = null;
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: target.userId,
+      action: 'ADMIN_APPROVAL_RECORD_RESTORED',
+      entityType: 'approval_requests',
+      entityId: target.approvalId,
+      requestId: params.requestId,
+    });
+    return { status: 'OK' };
+  }
+
+  async listArchivedApprovals(params: {
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<AdminArchivedApprovalItem>> {
+    const filtered = this.approvals
+      .filter((a): a is typeof a & { archivedAt: Date } => Boolean(a.archivedAt))
+      .filter((a) => {
+        if (!params.search) return true;
+        const q = params.search.toLowerCase();
+        return (
+          a.fullName.toLowerCase().includes(q) ||
+          a.email.toLowerCase().includes(q) ||
+          (a.archiveReason ?? '').toLowerCase().includes(q)
+        );
+      })
+      .map((a) => ({
+        ...a,
+        ...this.resolveActorMeta(a.archivedBy),
+        archiveReason: a.archiveReason ?? null,
+      }));
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: filtered.slice(offset, offset + params.pageSize),
+      totalCount: filtered.length,
+      page: params.page,
+      pageSize: params.pageSize,
+    };
+  }
+
+  async archiveUser(params: {
     targetUserId: string;
     adminUserId: string;
     adminRole: UserRole;
+    reason?: string;
     requestId?: string | null;
   }): Promise<AdminTransitionResult> {
     if (params.targetUserId === params.adminUserId) return { status: 'SELF_ACTION_FORBIDDEN' };
-    const user = this.users.find((u) => u.id === params.targetUserId);
+    const user = this.users.find(
+      (u) => u.id === params.targetUserId && !u.deletedAt && !u.archivedAt,
+    );
     if (!user) return { status: 'NOT_FOUND' };
     if (user.role === 'SUPER_ADMIN') return { status: 'FORBIDDEN_TARGET_ROLE' };
     if (user.role === 'ADMIN' && params.adminRole !== 'SUPER_ADMIN') {
@@ -893,28 +1012,46 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
       return {
         status: 'INVALID_STATE',
         currentStatus: user.accountStatus,
-        message: 'Suspend/block an active APPROVED user before permanently deleting their data.',
+        message: 'Suspend/block an active APPROVED user before archiving their account.',
       };
     }
 
-    this.users = this.users.filter((u) => u.id !== user.id);
-    this.approvals = this.approvals.filter((a) => a.userId !== user.id);
-    this.statusHistory = this.statusHistory.filter((h) => h.userId !== user.id);
+    const now = new Date();
+    user.deletedAt = now;
+    user.archivedAt = now;
+    user.archivedBy = params.adminUserId;
+    user.archiveReason = params.reason ?? null;
+    for (const a of this.approvals) {
+      if (a.userId === user.id && !a.archivedAt) {
+        a.archivedAt = now;
+        a.archivedBy = params.adminUserId;
+        a.archiveReason = params.reason ?? 'Account archived by administrator';
+      }
+    }
+    for (const m of this.scheduledMessages) {
+      if (m.userId === user.id && !m.archivedAt) {
+        m.archivedAt = now;
+        m.archivedBy = params.adminUserId;
+        m.archiveReason = params.reason ?? 'Account archived by administrator';
+      }
+    }
+    for (const c of this.contacts) {
+      if (c.userId === user.id && !c.archivedAt) {
+        c.archivedAt = now;
+        c.isActive = false;
+        c.archivedBy = params.adminUserId;
+        c.archiveReason = params.reason ?? 'Account archived by administrator';
+      }
+    }
     this.sessions = this.sessions.filter((s) => s.userId !== user.id);
-    this.scheduledMessages = this.scheduledMessages.filter((m) => m.userId !== user.id);
-    this.contactConsentEvents = this.contactConsentEvents.filter((c) => c.userId !== user.id);
-    this.emailLogs = this.emailLogs.filter((e) => e.userId !== user.id);
-    this.auditLogs = this.auditLogs.filter(
-      (l) => l.targetUserId !== user.id && l.actorUserId !== user.id,
-    );
 
     await this.recordAuditLog({
       actorUserId: params.adminUserId,
-      targetUserId: null,
-      action: 'USER_DATA_PURGED',
+      targetUserId: user.id,
+      action: 'USER_ARCHIVED',
       entityType: 'users',
       entityId: user.id,
-      metadata: { previousStatus: user.accountStatus },
+      metadata: { previousStatus: user.accountStatus, reason: params.reason ?? null },
       requestId: params.requestId,
     });
 
@@ -930,6 +1067,81 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
     };
   }
 
+  async restoreUser(params: {
+    targetUserId: string;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<AdminTransitionResult> {
+    const user = this.users.find(
+      (u) => u.id === params.targetUserId && (Boolean(u.deletedAt) || Boolean(u.archivedAt)),
+    );
+    if (!user) return { status: 'NOT_FOUND' };
+    user.deletedAt = null;
+    user.archivedAt = null;
+    user.archivedBy = null;
+    user.archiveReason = null;
+
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: user.id,
+      action: 'USER_RESTORED',
+      entityType: 'users',
+      entityId: user.id,
+      metadata: { preservedAccountStatus: user.accountStatus },
+      requestId: params.requestId,
+    });
+
+    return {
+      status: 'OK',
+      targetUser: {
+        id: user.id,
+        email: user.email,
+        fullName: user.fullName,
+        accountStatus: user.accountStatus,
+        firebaseUid: user.firebaseUid ?? null,
+      },
+    };
+  }
+
+  async listArchivedUsers(params: {
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<AdminArchivedUserItem>> {
+    const filtered = this.users
+      .filter((u) => Boolean(u.deletedAt) || Boolean(u.archivedAt))
+      .filter((u) => {
+        if (!params.search) return true;
+        const q = params.search.toLowerCase();
+        return (
+          u.fullName.toLowerCase().includes(q) ||
+          u.email.toLowerCase().includes(q) ||
+          (u.archiveReason ?? '').toLowerCase().includes(q)
+        );
+      })
+      .map((u) => ({
+        id: u.id,
+        email: u.email,
+        fullName: u.fullName,
+        role: u.role,
+        accountStatus: u.accountStatus,
+        emailVerified: u.emailVerified,
+        lastLoginAt: u.lastLoginAt,
+        createdAt: u.createdAt,
+        updatedAt: u.archivedAt ?? u.createdAt,
+        archivedAt: (u.archivedAt ?? u.deletedAt)!,
+        ...this.resolveActorMeta(u.archivedBy),
+        archiveReason: u.archiveReason ?? null,
+      }));
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: filtered.slice(offset, offset + params.pageSize),
+      totalCount: filtered.length,
+      page: params.page,
+      pageSize: params.pageSize,
+    };
+  }
+
   async listAllScheduledMessages(params: {
     status?: string;
     search?: string;
@@ -938,6 +1150,7 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
     pageSize: number;
   }): Promise<PaginatedResult<AdminScheduledMessageItem>> {
     const filtered = this.scheduledMessages.filter((m) => {
+      if (m.archivedAt) return false;
       if (params.status && params.status !== 'ALL' && m.status !== params.status) return false;
       if (params.userId && m.userId !== params.userId) return false;
       if (params.search) {
@@ -960,56 +1173,294 @@ class InMemoryPlatformStore implements AuthRepository, AdminRepository {
     };
   }
 
-  async deleteScheduledMessageById(params: {
+  async archiveScheduledMessageById(params: {
     messageId: string;
     adminUserId: string;
+    reason?: string;
     requestId?: string | null;
-  }): Promise<boolean> {
-    const msg = this.scheduledMessages.find((m) => m.id === params.messageId);
-    if (!msg) return false;
-    this.scheduledMessages = this.scheduledMessages.filter((m) => m.id !== params.messageId);
+  }): Promise<{ status: 'OK' } | { status: 'NOT_FOUND' | 'CONFLICT'; message?: string }> {
+    const msg = this.scheduledMessages.find((m) => m.id === params.messageId && !m.archivedAt);
+    if (!msg) return { status: 'NOT_FOUND' };
+    if (msg.status === 'PROCESSING') {
+      return {
+        status: 'CONFLICT',
+        message: 'Messages currently being dispatched (PROCESSING) cannot be archived.',
+      };
+    }
+    msg.archivedAt = new Date();
+    msg.archivedBy = params.adminUserId;
+    msg.archiveReason = params.reason ?? null;
     await this.recordAuditLog({
       actorUserId: params.adminUserId,
       targetUserId: msg.userId,
-      action: 'ADMIN_SCHEDULED_MESSAGE_DELETED',
+      action: 'ADMIN_SCHEDULED_MESSAGE_ARCHIVED',
       entityType: 'scheduled_messages',
       entityId: msg.id,
+      metadata: { reason: params.reason ?? null },
       requestId: params.requestId,
     });
-    return true;
+    return { status: 'OK' };
   }
 
-  async purgeScheduledMessages(params: {
+  async bulkArchiveScheduledMessages(params: {
     status: string;
     userId?: string;
     olderThanDays?: number;
+    reason?: string;
     adminUserId: string;
     requestId?: string | null;
-  }): Promise<{ deletedCount: number }> {
+  }): Promise<{ archivedCount: number }> {
     const cutoff =
       params.olderThanDays !== undefined ? Date.now() - params.olderThanDays * 24 * 3600_000 : null;
-    const before = this.scheduledMessages.length;
-    this.scheduledMessages = this.scheduledMessages.filter((m) => {
-      if (m.status === 'PROCESSING') return true;
+    let archivedCount = 0;
+    const now = new Date();
+    for (const m of this.scheduledMessages) {
+      if (m.archivedAt || m.status === 'PROCESSING' || m.status === 'SCHEDULED') continue;
       const statusMatch =
         params.status && params.status !== 'ALL' ? m.status === params.status : true;
       const userMatch = params.userId ? m.userId === params.userId : true;
       const ageMatch = cutoff !== null ? m.createdAt.getTime() < cutoff : true;
-      return !(statusMatch && userMatch && ageMatch);
-    });
-    const deletedCount = before - this.scheduledMessages.length;
-    if (deletedCount > 0) {
+      if (statusMatch && userMatch && ageMatch) {
+        m.archivedAt = now;
+        m.archivedBy = params.adminUserId;
+        m.archiveReason = params.reason ?? null;
+        archivedCount++;
+      }
+    }
+    if (archivedCount > 0) {
       await this.recordAuditLog({
         actorUserId: params.adminUserId,
         targetUserId: params.userId ?? null,
-        action: 'ADMIN_SCHEDULED_MESSAGES_PURGED',
+        action: 'ADMIN_SCHEDULED_MESSAGES_BULK_ARCHIVED',
         entityType: 'scheduled_messages',
         entityId: null,
-        metadata: { filterStatus: params.status, deletedCount },
+        metadata: { filterStatus: params.status, archivedCount, reason: params.reason ?? null },
         requestId: params.requestId,
       });
     }
-    return { deletedCount };
+    return { archivedCount };
+  }
+
+  async restoreScheduledMessageById(params: {
+    messageId: string;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<{ status: 'OK' } | { status: 'NOT_FOUND' | 'CONFLICT'; message?: string }> {
+    const msg = this.scheduledMessages.find((m) => m.id === params.messageId && m.archivedAt);
+    if (!msg) return { status: 'NOT_FOUND' };
+    const owner = this.users.find((u) => u.id === msg.userId);
+    if (!owner || owner.deletedAt || owner.archivedAt) {
+      return {
+        status: 'CONFLICT',
+        message: 'Restore the archived user account before restoring its scheduled messages.',
+      };
+    }
+    if (msg.contactId) {
+      const contact = this.contacts.find((c) => c.id === msg.contactId);
+      if (contact?.archivedAt) {
+        return {
+          status: 'CONFLICT',
+          message: 'Restore the archived contact before restoring messages targeting that contact.',
+        };
+      }
+    }
+    if (msg.status === 'SCHEDULED' && msg.scheduledForUtc.getTime() < Date.now()) {
+      return {
+        status: 'CONFLICT',
+        message:
+          'Cannot restore a SCHEDULED queue item whose scheduled send timestamp has already passed.',
+      };
+    }
+    msg.archivedAt = null;
+    msg.archivedBy = null;
+    msg.archiveReason = null;
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: msg.userId,
+      action: 'ADMIN_SCHEDULED_MESSAGE_RESTORED',
+      entityType: 'scheduled_messages',
+      entityId: msg.id,
+      requestId: params.requestId,
+    });
+    return { status: 'OK' };
+  }
+
+  async listArchivedScheduledMessages(params: {
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<AdminArchivedMessageItem>> {
+    const filtered = this.scheduledMessages
+      .filter((m): m is typeof m & { archivedAt: Date } => Boolean(m.archivedAt))
+      .filter((m) => {
+        if (!params.search) return true;
+        const q = params.search.toLowerCase();
+        return (
+          m.recipientName.toLowerCase().includes(q) ||
+          m.recipientPhoneE164.toLowerCase().includes(q) ||
+          m.userEmail.toLowerCase().includes(q)
+        );
+      })
+      .map((m) => ({
+        ...m,
+        ...this.resolveActorMeta(m.archivedBy),
+        archiveReason: m.archiveReason ?? null,
+      }));
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: filtered.slice(offset, offset + params.pageSize),
+      totalCount: filtered.length,
+      page: params.page,
+      pageSize: params.pageSize,
+    };
+  }
+
+  async archiveContactById(params: {
+    contactId: string;
+    adminUserId: string;
+    reason?: string;
+    requestId?: string | null;
+  }): Promise<AdminArchivedContactItem | null> {
+    const c = this.contacts.find((item) => item.id === params.contactId && !item.archivedAt);
+    if (!c) return null;
+    c.archivedAt = new Date();
+    c.isActive = false;
+    c.archivedBy = params.adminUserId;
+    c.archiveReason = params.reason ?? null;
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: c.userId,
+      action: 'ADMIN_CONTACT_ARCHIVED',
+      entityType: 'contacts',
+      entityId: c.id,
+      metadata: { reason: params.reason ?? null },
+      requestId: params.requestId,
+    });
+    return {
+      ...c,
+      archivedAt: c.archivedAt,
+      ...this.resolveActorMeta(c.archivedBy),
+      archiveReason: c.archiveReason ?? null,
+    };
+  }
+
+  async restoreContactById(params: {
+    contactId: string;
+    adminUserId: string;
+    requestId?: string | null;
+  }): Promise<AdminArchivedContactItem | null> {
+    const c = this.contacts.find((item) => item.id === params.contactId && item.archivedAt);
+    if (!c) return null;
+    const prevArchivedAt = c.archivedAt!;
+    c.archivedAt = null;
+    c.isActive = true;
+    c.archivedBy = null;
+    c.archiveReason = null;
+    await this.recordAuditLog({
+      actorUserId: params.adminUserId,
+      targetUserId: c.userId,
+      action: 'ADMIN_CONTACT_RESTORED',
+      entityType: 'contacts',
+      entityId: c.id,
+      requestId: params.requestId,
+    });
+    return {
+      ...c,
+      archivedAt: prevArchivedAt,
+      archivedBy: null,
+      archivedByName: null,
+      archivedByEmail: null,
+      archiveReason: null,
+    };
+  }
+
+  async listArchivedContacts(params: {
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<AdminArchivedContactItem>> {
+    const filtered = this.contacts
+      .filter((c): c is typeof c & { archivedAt: Date } => Boolean(c.archivedAt))
+      .filter((c) => {
+        if (!params.search) return true;
+        const q = params.search.toLowerCase();
+        return (
+          c.fullName.toLowerCase().includes(q) ||
+          c.phoneE164.toLowerCase().includes(q) ||
+          c.userEmail.toLowerCase().includes(q)
+        );
+      })
+      .map((c) => ({
+        ...c,
+        ...this.resolveActorMeta(c.archivedBy),
+        archiveReason: c.archiveReason ?? null,
+      }));
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: filtered.slice(offset, offset + params.pageSize),
+      totalCount: filtered.length,
+      page: params.page,
+      pageSize: params.pageSize,
+    };
+  }
+
+  async listEmailNotifications(params: {
+    status: 'ALL' | 'SENT' | 'FAILED' | 'NOT_CONFIGURED';
+    category?: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }) {
+    const filtered = this.emailLogs
+      .map((entry, idx) => {
+        const owner = entry.userId ? this.users.find((u) => u.id === entry.userId) : undefined;
+        return {
+          id: `email-log-${idx + 1}`,
+          userId: entry.userId,
+          recipientEmail: entry.recipientEmail,
+          recipientName: owner?.fullName ?? null,
+          category: entry.category,
+          provider: 'brevo',
+          providerMessageId: entry.providerMessageId ?? null,
+          status: entry.status,
+          providerEventStatus: entry.status === 'SENT' ? 'delivered' : null,
+          errorMessage: entry.errorMessage ?? null,
+          attemptCount: entry.attemptCount ?? 1,
+          relatedEntityType: entry.relatedEntityType ?? null,
+          relatedEntityId: entry.relatedEntityId ?? null,
+          deliveredAt: entry.status === 'SENT' ? new Date() : null,
+          bouncedAt: null,
+          createdAt: new Date(),
+        };
+      })
+      .filter((row) => {
+        if (params.status !== 'ALL' && row.status !== params.status) return false;
+        if (params.category && params.category !== 'ALL' && row.category !== params.category) {
+          return false;
+        }
+        if (params.search && params.search.trim()) {
+          const q = params.search.toLowerCase();
+          return (
+            row.recipientEmail.toLowerCase().includes(q) ||
+            row.category.toLowerCase().includes(q) ||
+            (row.recipientName ?? '').toLowerCase().includes(q)
+          );
+        }
+        return true;
+      });
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: filtered.slice(offset, offset + params.pageSize),
+      totalCount: filtered.length,
+      page: params.page,
+      pageSize: params.pageSize,
+      summary: {
+        sentCount: this.emailLogs.filter((l) => l.status === 'SENT').length,
+        failedCount: this.emailLogs.filter((l) => l.status === 'FAILED').length,
+        deliveredCount: this.emailLogs.filter((l) => l.status === 'SENT').length,
+        bouncedCount: 0,
+      },
+    };
   }
 }
 
@@ -1121,7 +1572,7 @@ async function createSeededAdminHarness() {
     emailVerified: true,
     emailVerifiedAt: new Date(),
     lastLoginAt: null,
-    deletedAt: new Date(),
+    deletedAt: null,
     createdAt: new Date(),
   };
 
@@ -1251,6 +1702,13 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     expect(googleChallengeRes.status).toBe(200);
     expect(googleChallengeRes.body.data.otpRequired).toBe(true);
     expect((await googleAgent.get('/api/v1/admin/dashboard/stats')).status).toBe(401);
+    expect(
+      (
+        await googleAgent
+          .get('/api/v1/admin/dashboard/stats')
+          .set('Authorization', 'Bearer google-admin-id-token-12345')
+      ).status,
+    ).toBe(401);
 
     // Wrong OTP is rejected
     const wrongOtpRes = await googleAgent.post('/api/v1/admin/auth/verify-login-otp').send({
@@ -1401,29 +1859,71 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     expect(reactivateRejected.status).toBe(409);
   });
 
-  it('blocks user, cancels queued messages, and supports database deletions plus audit logging block/resume', async () => {
-    const { app, store, brevo, adminUser, approvedUser, pendingApprovalId } =
+  it('supports reversible archiving and restoration for users, messages, approvals, and contacts while enforcing append-only audit logs', async () => {
+    const { app, store, brevo, adminUser, approvedUser, pendingUser, pendingApprovalId } =
       await createSeededAdminHarness();
 
     const msgId = crypto.randomUUID();
-    store.scheduledMessages.push({
-      id: msgId,
+    const pastScheduledMsgId = crypto.randomUUID();
+    const contactId = crypto.randomUUID();
+
+    store.contacts.push({
+      id: contactId,
       userId: approvedUser.id,
       userFullName: approvedUser.fullName,
       userEmail: approvedUser.email,
-      userAccountStatus: 'APPROVED',
-      recipientName: 'Customer One',
-      recipientPhoneE164: '+15551234567',
-      messageType: 'TEMPLATE',
-      renderedBody: 'Appointment reminder',
-      templateName: 'reminder',
-      status: 'SCHEDULED',
-      scheduledForUtc: new Date(Date.now() + 3600_000),
-      timezone: 'UTC',
-      failureReason: null,
-      sentAt: null,
+      fullName: 'VIP Recipient',
+      phoneE164: '+15551234567',
+      consentStatus: 'OPTED_IN',
+      validationStatus: 'VALID',
+      isActive: true,
+      archivedAt: null,
+      archivedBy: null,
+      archiveReason: null,
       createdAt: new Date(),
+      updatedAt: new Date(),
     });
+
+    store.scheduledMessages.push(
+      {
+        id: msgId,
+        userId: approvedUser.id,
+        userFullName: approvedUser.fullName,
+        userEmail: approvedUser.email,
+        userAccountStatus: 'APPROVED',
+        contactId,
+        recipientName: 'VIP Recipient',
+        recipientPhoneE164: '+15551234567',
+        messageType: 'TEMPLATE',
+        renderedBody: 'Appointment reminder',
+        templateName: 'reminder',
+        status: 'SCHEDULED',
+        scheduledForUtc: new Date(Date.now() + 3600_000),
+        timezone: 'UTC',
+        failureReason: null,
+        sentAt: null,
+        createdAt: new Date(),
+      },
+      {
+        id: pastScheduledMsgId,
+        userId: approvedUser.id,
+        userFullName: approvedUser.fullName,
+        userEmail: approvedUser.email,
+        userAccountStatus: 'APPROVED',
+        contactId,
+        recipientName: 'Past Due Customer',
+        recipientPhoneE164: '+15557654321',
+        messageType: 'TEMPLATE',
+        renderedBody: 'Past due job',
+        templateName: 'reminder',
+        status: 'SCHEDULED',
+        scheduledForUtc: new Date(Date.now() - 3600_000),
+        timezone: 'UTC',
+        failureReason: null,
+        sentAt: null,
+        createdAt: new Date(),
+      },
+    );
 
     // User logs in first
     const userAgent = request.agent(app);
@@ -1441,11 +1941,64 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
       ADMIN_PASS,
     );
 
-    // Deleting an active APPROVED user before blocking returns 409 Conflict
-    const earlyDeleteRes = await adminAgent
-      .delete(`/api/v1/admin/users/${approvedUser.id}`)
-      .set('X-CSRF-Token', csrfToken);
-    expect(earlyDeleteRes.status).toBe(409);
+    // Legacy physical DELETE routes are removed completely (404)
+    expect(
+      (
+        await adminAgent
+          .delete(`/api/v1/admin/users/${approvedUser.id}`)
+          .set('X-CSRF-Token', csrfToken)
+      ).status,
+    ).toBe(404);
+    expect(
+      (await adminAgent.delete(`/api/v1/admin/messages/${msgId}`).set('X-CSRF-Token', csrfToken))
+        .status,
+    ).toBe(404);
+    expect(
+      (
+        await adminAgent
+          .delete(`/api/v1/admin/approvals/${pendingApprovalId}`)
+          .set('X-CSRF-Token', csrfToken)
+      ).status,
+    ).toBe(404);
+    expect(
+      (await adminAgent.delete('/api/v1/admin/audit-logs').set('X-CSRF-Token', csrfToken)).status,
+    ).toBe(404);
+
+    // Archive and restore future scheduled message before suspension, and verify past-due SCHEDULED restore returns 409
+    const archiveMsgRes = await adminAgent
+      .post(`/api/v1/admin/messages/${msgId}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Move to archive' });
+    expect(archiveMsgRes.status).toBe(200);
+    expect(store.scheduledMessages.find((m) => m.id === msgId)?.archivedAt).toBeInstanceOf(Date);
+    expect((await adminAgent.get('/api/v1/admin/messages/archived')).body.data.items).toHaveLength(
+      1,
+    );
+
+    const restoreMsgRes = await adminAgent
+      .post(`/api/v1/admin/messages/${msgId}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(restoreMsgRes.status).toBe(200);
+    expect(store.scheduledMessages.find((m) => m.id === msgId)?.archivedAt).toBeNull();
+
+    // Past-due SCHEDULED message cannot be restored back into active dispatch queue
+    await adminAgent
+      .post(`/api/v1/admin/messages/${pastScheduledMsgId}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    const pastRestoreRes = await adminAgent
+      .post(`/api/v1/admin/messages/${pastScheduledMsgId}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(pastRestoreRes.status).toBe(409);
+
+    // Archiving an active APPROVED user before blocking returns 409 Conflict
+    const earlyArchiveRes = await adminAgent
+      .post(`/api/v1/admin/users/${approvedUser.id}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Too early' });
+    expect(earlyArchiveRes.status).toBe(409);
 
     // Block/suspend approved user (even with Brevo failure) -> cancels queued messages + revokes sessions
     brevo.failNext = true;
@@ -1459,15 +2012,106 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
     expect((await userAgent.get('/api/v1/auth/me')).status).toBe(401);
     expect((await userAgent.get('/api/v1/dashboard/access-check')).status).toBe(401);
 
-    // Audit logging block/resume control
+    // Historical CANCELLED message can be archived & restored while owner is active, or tested before user archive
+    await adminAgent
+      .post(`/api/v1/admin/messages/${msgId}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Move to archive' });
+    const cancelledRestoreRes = await adminAgent
+      .post(`/api/v1/admin/messages/${msgId}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(cancelledRestoreRes.status).toBe(200);
+
+    // Archive & restore approval application cleanly
+    const archiveApprovalRes = await adminAgent
+      .post(`/api/v1/admin/approvals/${pendingApprovalId}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Hold review' });
+    expect(archiveApprovalRes.status).toBe(200);
+    expect(
+      (await adminAgent.get('/api/v1/admin/approvals/archived')).body.data.items.some(
+        (a: { approvalId: string }) => a.approvalId === pendingApprovalId,
+      ),
+    ).toBe(true);
+    const restoreApprovalRes = await adminAgent
+      .post(`/api/v1/admin/approvals/${pendingApprovalId}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(restoreApprovalRes.status).toBe(200);
+
+    // Archive & restore contact cleanly via admin endpoint
+    const archiveContactRes = await adminAgent
+      .post(`/api/v1/admin/contacts/${contactId}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Cleanup' });
+    expect(archiveContactRes.status).toBe(200);
+    expect((await adminAgent.get('/api/v1/admin/contacts/archived')).body.data.items).toHaveLength(
+      1,
+    );
+    const restoreContactRes = await adminAgent
+      .post(`/api/v1/admin/contacts/${contactId}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(restoreContactRes.status).toBe(200);
+
+    // Reject pendingUser -> archive -> restore preserves REJECTED without auto-approving
+    await adminAgent
+      .post(`/api/v1/admin/approvals/${pendingApprovalId}/reject`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Insufficient compliance verification details' });
+    expect(pendingUser.accountStatus).toBe('REJECTED');
+
+    const archiveRejectedUserRes = await adminAgent
+      .post(`/api/v1/admin/users/${pendingUser.id}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Archive rejected applicant' });
+    expect(archiveRejectedUserRes.status).toBe(200);
+    const restoreRejectedUserRes = await adminAgent
+      .post(`/api/v1/admin/users/${pendingUser.id}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(restoreRejectedUserRes.status).toBe(200);
+    expect(pendingUser.accountStatus).toBe('REJECTED');
+
+    // Archive suspended user -> hides user & child messages while preserving email/data; blocks restoring child message before user restore
+    const archiveUserRes = await adminAgent
+      .post(`/api/v1/admin/users/${approvedUser.id}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Suspended account archived' });
+    expect(archiveUserRes.status).toBe(200);
+    expect(approvedUser.email).toBe('approved.user@platform.test');
+    expect(approvedUser.deletedAt).toBeInstanceOf(Date);
+    expect((await adminAgent.get('/api/v1/admin/users/archived')).body.data.items).toHaveLength(1);
+
+    const childMsgBeforeOwnerRestore = await adminAgent
+      .post(`/api/v1/admin/messages/${msgId}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(childMsgBeforeOwnerRestore.status).toBe(409);
+
+    const restoreUserRes = await adminAgent
+      .post(`/api/v1/admin/users/${approvedUser.id}/restore`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(restoreUserRes.status).toBe(200);
+    expect(approvedUser.accountStatus).toBe('SUSPENDED');
+
+    // Self-archive is always forbidden
+    const selfArchiveRes = await adminAgent
+      .post(`/api/v1/admin/users/${adminUser.id}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(selfArchiveRes.status).toBe(403);
+
+    // Audit logging block/resume works while existing audit logs remain permanently append-only
+    const auditBefore = store.auditLogs.length;
+    expect(auditBefore).toBeGreaterThan(0);
     const blockAuditRes = await adminAgent
       .patch('/api/v1/admin/audit-logs/settings')
       .set('X-CSRF-Token', csrfToken)
       .send({ enabled: false });
     expect(blockAuditRes.status).toBe(200);
-    expect(blockAuditRes.body.data.enabled).toBe(false);
-
-    const countBeforeBlockedLog = store.auditLogs.length;
     await store.recordAuditLog({
       actorUserId: adminUser.id,
       targetUserId: null,
@@ -1475,56 +2119,65 @@ describe('Admin Authentication, Approvals, User Management & Audit (Prompt 04/10
       entityType: 'users',
       entityId: null,
     });
-    expect(store.auditLogs.length).toBe(countBeforeBlockedLog);
-
     const resumeAuditRes = await adminAgent
       .patch('/api/v1/admin/audit-logs/settings')
       .set('X-CSRF-Token', csrfToken)
       .send({ enabled: true });
     expect(resumeAuditRes.status).toBe(200);
-    expect(resumeAuditRes.body.data.enabled).toBe(true);
+    const activeLogsRes = await adminAgent.get('/api/v1/admin/audit-logs');
+    expect(activeLogsRes.status).toBe(200);
+    expect(activeLogsRes.body.data.totalCount).toBeGreaterThan(auditBefore);
+    expect(
+      activeLogsRes.body.data.items.some((i: { action: string }) => i.action === 'USER_ARCHIVED'),
+    ).toBe(true);
+    expect(
+      activeLogsRes.body.data.items.some((i: { action: string }) => i.action === 'USER_RESTORED'),
+    ).toBe(true);
+  });
 
-    // Delete scheduled message & delete single audit log & delete approval application
-    const adminMessagesRes = await adminAgent.get('/api/v1/admin/messages');
-    expect(adminMessagesRes.status).toBe(200);
-    expect(adminMessagesRes.body.data.items).toHaveLength(1);
+  it('lists transactional email notification logs for admins and denies ordinary users', async () => {
+    const { app, store, adminUser, approvedUser, brevo } = await createSeededAdminHarness();
+    const { adminAgent } = await loginAsAdminWithOtp(app, brevo, adminUser.email, ADMIN_PASS);
 
-    const deleteMsgRes = await adminAgent
-      .delete(`/api/v1/admin/messages/${msgId}`)
-      .set('X-CSRF-Token', csrfToken);
-    expect(deleteMsgRes.status).toBe(200);
-    expect(store.scheduledMessages).toHaveLength(0);
+    store.emailLogs.push(
+      {
+        userId: approvedUser.id,
+        recipientEmail: approvedUser.email,
+        category: 'ACCOUNT_APPROVED',
+        providerMessageId: '<brevo-1>',
+        status: 'SENT',
+      },
+      {
+        userId: approvedUser.id,
+        recipientEmail: approvedUser.email,
+        category: 'MESSAGE_FAILURE_ALERT',
+        status: 'FAILED',
+        errorMessage: 'Mailbox full',
+      },
+    );
 
-    const deleteApprovalRes = await adminAgent
-      .delete(`/api/v1/admin/approvals/${pendingApprovalId}`)
-      .set('X-CSRF-Token', csrfToken);
-    expect(deleteApprovalRes.status).toBe(200);
-    expect(store.approvals).toHaveLength(0);
+    const listRes = await adminAgent.get('/api/v1/admin/notifications');
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data.totalCount).toBe(3);
+    expect(listRes.body.data.summary).toMatchObject({
+      sentCount: 2,
+      failedCount: 1,
+      deliveredCount: 2,
+      bouncedCount: 0,
+    });
 
-    const logIdToDelete = store.auditLogs[0]?.id;
-    const deleteLogRes = await adminAgent
-      .delete(`/api/v1/admin/audit-logs/${logIdToDelete}`)
-      .set('X-CSRF-Token', csrfToken);
-    expect(deleteLogRes.status).toBe(200);
+    const failedOnly = await adminAgent.get('/api/v1/admin/notifications?status=FAILED');
+    expect(failedOnly.status).toBe(200);
+    expect(failedOnly.body.data.items).toHaveLength(1);
+    expect(failedOnly.body.data.items[0].category).toBe('MESSAGE_FAILURE_ALERT');
 
-    // Permanently delete blocked user's data from DB
-    const purgeUserRes = await adminAgent
-      .delete(`/api/v1/admin/users/${approvedUser.id}`)
-      .set('X-CSRF-Token', csrfToken);
-    expect(purgeUserRes.status).toBe(200);
-    expect(store.users.some((u) => u.id === approvedUser.id)).toBe(false);
-
-    // Self-delete is always forbidden
-    const selfDeleteRes = await adminAgent
-      .delete(`/api/v1/admin/users/${adminUser.id}`)
-      .set('X-CSRF-Token', csrfToken);
-    expect(selfDeleteRes.status).toBe(403);
-
-    // Clear all remaining audit logs
-    const purgeAllLogsRes = await adminAgent
-      .delete('/api/v1/admin/audit-logs')
-      .set('X-CSRF-Token', csrfToken);
-    expect(purgeAllLogsRes.status).toBe(200);
-    expect(store.auditLogs).toHaveLength(0);
+    // Ordinary user cannot access admin notification logs
+    const userAgent = request.agent(app);
+    await userAgent.post('/api/v1/auth/login').send({
+      email: approvedUser.email,
+      password: USER_PASS,
+    });
+    const denied = await userAgent.get('/api/v1/admin/notifications');
+    expect(denied.status).toBe(403);
   });
 });

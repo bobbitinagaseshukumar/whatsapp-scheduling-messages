@@ -9,6 +9,8 @@ import {
   buildEmailChangeOtpEmail,
   buildPasswordChangedEmail,
   buildPasswordChangeOtpEmail,
+  buildProfileChangedNoticeEmail,
+  buildProfileChangeOtpEmail,
 } from '../integrations/brevo/brevoTemplates';
 import {
   defaultFirebaseAuthProvider,
@@ -21,6 +23,8 @@ import {
 import {
   defaultUserDashboardRepository,
   type NotificationPreferencesRecord,
+  type ProfileChangePendingPayload,
+  type ProfileChangeType,
   type UserActivityCategory,
   type UserActivityRecord,
   type UserDashboardRepository,
@@ -44,13 +48,16 @@ import {
   verifyOtpHash,
   verifyPassword,
 } from '../utils/crypto';
+import { normalizePhoneToE164 } from '../utils/phone';
 import type {
   ChangeEmailInput,
   ChangePasswordInput,
   RequestChangeEmailOtpInput,
   RequestChangePasswordOtpInput,
+  RequestProfileChangeOtpInput,
   UpdateNotificationPreferencesInput,
   UpdateProfileInput,
+  VerifyProfileChangeOtpInput,
 } from '../validators/account.validator';
 import { mapOtpFailureToError } from './auth.service';
 
@@ -130,10 +137,32 @@ export interface SafeUserProfileResponse {
   accountStatus: string;
   fullName: string;
   displayName: string | null;
+  countryCode: string | null;
+  phoneNumber: string | null;
+  phoneE164: string | null;
+  phoneVerified: boolean;
+  phoneVerifiedAt: string | null;
   timezone: string;
+  hasPassword: boolean;
   lastLoginAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RequestProfileChangeOtpResult {
+  emailMasked: string;
+  emailSent: boolean;
+  expiresInMinutes: number;
+  cooldownSeconds: number;
+  changeType: ProfileChangeType;
+  message: string;
+}
+
+export interface VerifyProfileChangeResult {
+  profile: SafeUserProfileResponse;
+  notificationSent: boolean;
+  firebaseSyncPending: boolean;
+  message: string;
 }
 
 export interface SafeNotificationPreferencesResponse {
@@ -184,7 +213,13 @@ function serializeProfile(record: UserProfileRecord): SafeUserProfileResponse {
     accountStatus: record.accountStatus,
     fullName: record.fullName,
     displayName: record.displayName,
+    countryCode: record.countryCode,
+    phoneNumber: record.phoneNumber,
+    phoneE164: record.phoneE164,
+    phoneVerified: record.phoneVerified,
+    phoneVerifiedAt: record.phoneVerifiedAt ? record.phoneVerifiedAt.toISOString() : null,
     timezone: record.timezone,
+    hasPassword: record.hasPassword,
     lastLoginAt: record.lastLoginAt ? record.lastLoginAt.toISOString() : null,
     createdAt: record.createdAt.toISOString(),
     updatedAt: record.updatedAt.toISOString(),
@@ -216,6 +251,11 @@ export class UserDashboardService {
     currentPassword: string,
     actorAuthTimeSeconds?: number | null,
   ): Promise<boolean> {
+    // Passwordless OAuth (Google) accounts authenticate sensitive flows via active session + email OTP
+    if (!credentials.passwordHash) {
+      return currentPassword.trim().length === 0;
+    }
+
     if (credentials.firebaseUid && this.firebaseAuth.isConfigured()) {
       if (this.firebaseAuth.hasPasswordVerificationSupport()) {
         return this.firebaseAuth.verifyPasswordWithRestApi(credentials.email, currentPassword);
@@ -230,9 +270,6 @@ export class UserDashboardService {
       return hasRecentFirebaseReauth;
     }
 
-    if (!credentials.passwordHash) {
-      return false;
-    }
     return verifyPassword(credentials.passwordHash, currentPassword);
   }
 
@@ -448,10 +485,18 @@ export class UserDashboardService {
       throw new NotFoundError('User profile not found.');
     }
 
+    if (input.fullName.trim() !== existing.fullName) {
+      throw new AppError({
+        statusCode: 403,
+        code: 'OTP_VERIFICATION_REQUIRED',
+        message: 'Full name changes require email OTP verification.',
+      });
+    }
+
     const updated = await this.repo.updateProfile(
       {
         userId,
-        fullName: input.fullName,
+        fullName: input.fullName.trim(),
         displayName: input.displayName,
         timezone: input.timezone,
       },
@@ -471,6 +516,276 @@ export class UserDashboardService {
     );
 
     return serializeProfile(updated);
+  }
+
+  async requestProfileChangeOtp(
+    userId: string,
+    input: RequestProfileChangeOtpInput,
+    meta: RequestMetadata,
+  ): Promise<RequestProfileChangeOtpResult> {
+    if (!this.repo.issueProfileChangeOtp || !this.repo.invalidateProfileChangeOtpById) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'Profile change OTP storage is not configured.',
+      });
+    }
+
+    const existing = await this.repo.getProfileByUserId(userId);
+    if (!existing) {
+      throw new NotFoundError('User profile not found.');
+    }
+
+    const nextFullName = input.fullName.trim();
+    const nameChanged = nextFullName !== existing.fullName;
+
+    let normalizedCountryCode: string | null | undefined = undefined;
+    let normalizedPhoneNumber: string | null | undefined = undefined;
+    let normalizedPhoneE164: string | null | undefined = undefined;
+
+    if (input.phoneNumber !== undefined) {
+      const trimmedPhone = (input.phoneNumber ?? '').trim();
+      if (trimmedPhone.length === 0) {
+        normalizedCountryCode = null;
+        normalizedPhoneNumber = null;
+        normalizedPhoneE164 = null;
+      } else {
+        const phoneCheck = normalizePhoneToE164(trimmedPhone, input.countryCode ?? undefined);
+        if (!phoneCheck.valid) {
+          throw new AppError({
+            statusCode: 400,
+            code: 'INVALID_PHONE_NUMBER',
+            message: phoneCheck.error,
+          });
+        }
+        normalizedCountryCode = `+${phoneCheck.countryCode}`;
+        normalizedPhoneNumber = phoneCheck.nationalNumber;
+        normalizedPhoneE164 = phoneCheck.e164;
+      }
+    }
+
+    const phoneChanged =
+      normalizedPhoneE164 !== undefined && normalizedPhoneE164 !== existing.phoneE164;
+    const displayNameChanged =
+      input.displayName !== undefined && (input.displayName ?? null) !== existing.displayName;
+    const timezoneChanged =
+      input.timezone !== undefined && input.timezone.trim() !== existing.timezone;
+
+    if (!nameChanged && !phoneChanged && !displayNameChanged && !timezoneChanged) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'NO_PROFILE_CHANGES',
+        message: 'No profile changes detected to verify.',
+      });
+    }
+
+    const changeType: ProfileChangeType =
+      nameChanged && phoneChanged
+        ? 'SENSITIVE_PROFILE_CHANGE'
+        : nameChanged
+          ? 'FULL_NAME_CHANGE'
+          : phoneChanged
+            ? 'PHONE_CHANGE'
+            : 'SENSITIVE_PROFILE_CHANGE';
+
+    const oneHourAgo = new Date(Date.now() - 3600_000);
+    if (this.repo.getProfileChangeOtpState) {
+      const otpState = await this.repo.getProfileChangeOtpState(userId, oneHourAgo);
+      const latest = otpState.latest;
+      if (latest && !latest.invalidatedAt && !latest.consumedAt) {
+        const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
+        if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
+          const retryAfter = env.OTP_RESEND_COOLDOWN_SECONDS - elapsedSeconds;
+          throw new TooManyRequestsError(
+            `Please wait ${retryAfter} seconds before requesting another verification code.`,
+            retryAfter,
+          );
+        }
+      }
+      if (otpState.recentCount >= 5) {
+        throw new TooManyRequestsError(
+          'Too many profile-change verification requests. Please try again later.',
+          3600,
+        );
+      }
+    }
+
+    const pendingPayload: ProfileChangePendingPayload = {
+      fullName: nextFullName,
+      ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+      ...(input.timezone !== undefined ? { timezone: input.timezone.trim() } : {}),
+      ...(normalizedPhoneE164 !== undefined
+        ? {
+            countryCode: normalizedCountryCode ?? null,
+            phoneNumber: normalizedPhoneNumber ?? null,
+            phoneE164: normalizedPhoneE164 ?? null,
+          }
+        : {}),
+    };
+
+    const otp = generateNumericOtp(6);
+    const expiresAt = new Date(Date.now() + env.OTP_EXPIRY_MINUTES * 60_000);
+    const otpId = await this.repo.issueProfileChangeOtp({
+      userId,
+      changeType,
+      pendingPayload,
+      otpHash: hashOtp(userId, 'PROFILE_CHANGE', otp),
+      expiresAt,
+      maxAttempts: env.OTP_MAX_ATTEMPTS,
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+
+    const summaryParts = [
+      nameChanged ? 'full name' : null,
+      phoneChanged ? 'verified phone number' : null,
+      displayNameChanged ? 'display name' : null,
+      timezoneChanged ? 'timezone' : null,
+    ].filter((part): part is string => part !== null);
+
+    const template = buildProfileChangeOtpEmail({
+      fullName: existing.fullName,
+      changeSummary: summaryParts.join(', ') || 'account profile details',
+      otp,
+      expiryMinutes: env.OTP_EXPIRY_MINUTES,
+    });
+
+    const delivery = await this.brevoSender.sendEmail({
+      toEmail: existing.email,
+      toName: existing.fullName,
+      subject: template.subject,
+      htmlContent: template.htmlContent,
+      textContent: template.textContent,
+      category: 'PROFILE_CHANGE_OTP',
+    });
+
+    await this.repo
+      .recordEmailDelivery({
+        userId,
+        recipientEmail: existing.email,
+        category: 'PROFILE_CHANGE_OTP',
+        providerMessageId: delivery.messageId,
+        status: delivery.status,
+        errorMessage: delivery.errorMessage,
+        relatedEntityType: 'PROFILE_CHANGE_OTP',
+        relatedEntityId: otpId,
+      })
+      .catch(() => undefined);
+
+    if (delivery.status !== 'SENT') {
+      await this.repo.invalidateProfileChangeOtpById(otpId);
+      throw new AppError({
+        statusCode: delivery.status === 'NOT_CONFIGURED' ? 503 : 502,
+        code:
+          delivery.status === 'NOT_CONFIGURED'
+            ? 'EMAIL_PROVIDER_NOT_CONFIGURED'
+            : 'EMAIL_DELIVERY_FAILED',
+        message: 'Could not send profile verification OTP right now. Please try again later.',
+      });
+    }
+
+    return {
+      emailMasked: maskEmail(existing.email),
+      emailSent: true,
+      expiresInMinutes: env.OTP_EXPIRY_MINUTES,
+      cooldownSeconds: env.OTP_RESEND_COOLDOWN_SECONDS,
+      changeType,
+      message: 'A 6-digit verification code has been sent to your registered email address.',
+    };
+  }
+
+  async verifyAndApplyProfileChange(
+    userId: string,
+    input: VerifyProfileChangeOtpInput,
+    meta: RequestMetadata,
+  ): Promise<VerifyProfileChangeResult> {
+    if (!this.repo.verifyProfileChangeOtpAndApply) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'Profile change OTP verification is not configured.',
+      });
+    }
+
+    const existing = await this.repo.getProfileByUserId(userId);
+    if (!existing) {
+      throw new NotFoundError('User profile not found.');
+    }
+
+    const outcome = await this.repo.verifyProfileChangeOtpAndApply({
+      userId,
+      verifyHash: (expectedHash) =>
+        verifyOtpHash(expectedHash, userId, 'PROFILE_CHANGE', input.otp),
+      onVerifiedBeforeCommit: async ({ firebaseUid, nextFullName }) => {
+        if (
+          firebaseUid &&
+          this.firebaseAuth.isConfigured() &&
+          nextFullName.trim() !== existing.fullName
+        ) {
+          try {
+            await this.firebaseAuth.updateUser(firebaseUid, { displayName: nextFullName });
+            return { firebaseSyncPending: false };
+          } catch {
+            return { firebaseSyncPending: true };
+          }
+        }
+        return { firebaseSyncPending: false };
+      },
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+
+    if (outcome.status !== 'VERIFIED' || !outcome.profile) {
+      mapOtpFailureToError(outcome, 'profile update');
+      throw new BadRequestError('Invalid profile verification code.');
+    }
+
+    const changedParts = [
+      outcome.previousFullName && outcome.previousFullName !== outcome.profile.fullName
+        ? 'full name'
+        : null,
+      outcome.previousPhoneE164 !== outcome.profile.phoneE164 ? 'verified phone number' : null,
+      existing.timezone !== outcome.profile.timezone ? 'timezone' : null,
+    ].filter((part): part is string => part !== null);
+
+    const template = buildProfileChangedNoticeEmail({
+      fullName: outcome.profile.fullName,
+      updatedFieldsSummary: changedParts.join(', ') || 'account profile details',
+    });
+
+    const notificationSent = await this.trySendEmail(userId, {
+      toEmail: outcome.profile.email,
+      toName: outcome.profile.fullName,
+      subject: template.subject,
+      htmlContent: template.htmlContent,
+      textContent: template.textContent,
+      category: 'PROFILE_CHANGED_NOTICE',
+    });
+
+    if (this.repo.createInAppNotifications) {
+      await this.repo
+        .createInAppNotifications([
+          {
+            userId,
+            category: 'PROFILE_UPDATED',
+            title: 'Profile details updated',
+            message: `Your ${changedParts.join(', ') || 'account profile'} changes have been verified and saved.`,
+            metadata: {
+              firebaseSyncPending: Boolean(outcome.firebaseSyncPending),
+            },
+          },
+        ])
+        .catch(() => undefined);
+    }
+
+    return {
+      profile: serializeProfile(outcome.profile),
+      notificationSent,
+      firebaseSyncPending: Boolean(outcome.firebaseSyncPending),
+      message: 'Your profile changes have been verified and saved.',
+    };
   }
 
   async requestChangePasswordOtp(
@@ -493,7 +808,15 @@ export class UserDashboardService {
       throw new UnauthorizedError('Your current password is incorrect.');
     }
 
-    const latest = await this.repo.getLatestPasswordChangeOtp(userId);
+    const oneHourAgo = new Date(Date.now() - 3600_000);
+    const otpState = this.repo.getPasswordChangeOtpState
+      ? await this.repo.getPasswordChangeOtpState(userId, oneHourAgo)
+      : {
+          latest: await this.repo.getLatestPasswordChangeOtp(userId),
+          recentCount: await this.repo.countRecentPasswordChangeOtps(userId, oneHourAgo),
+        };
+
+    const latest = otpState.latest;
     if (latest && !latest.invalidatedAt && !latest.consumedAt) {
       const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
       if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
@@ -505,9 +828,7 @@ export class UserDashboardService {
       }
     }
 
-    const oneHourAgo = new Date(Date.now() - 3600_000);
-    const recentCount = await this.repo.countRecentPasswordChangeOtps(userId, oneHourAgo);
-    if (recentCount >= 5) {
+    if (otpState.recentCount >= 5) {
       throw new TooManyRequestsError(
         'Too many password-change verification requests. Please try again later.',
         3600,
@@ -685,7 +1006,15 @@ export class UserDashboardService {
 
     await this.ensureEmailChangeTargetAvailable(credentials, input.newEmail);
 
-    const latest = await this.repo.getLatestEmailChangeOtp(userId);
+    const oneHourAgo = new Date(Date.now() - 3600_000);
+    const emailOtpState = this.repo.getEmailChangeOtpState
+      ? await this.repo.getEmailChangeOtpState(userId, oneHourAgo)
+      : {
+          latest: await this.repo.getLatestEmailChangeOtp(userId),
+          recentCount: await this.repo.countRecentEmailChangeOtps(userId, oneHourAgo),
+        };
+
+    const latest = emailOtpState.latest;
     if (latest && !latest.invalidatedAt && !latest.consumedAt) {
       const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
       if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
@@ -697,9 +1026,7 @@ export class UserDashboardService {
       }
     }
 
-    const oneHourAgo = new Date(Date.now() - 3600_000);
-    const recentCount = await this.repo.countRecentEmailChangeOtps(userId, oneHourAgo);
-    if (recentCount >= 5) {
+    if (emailOtpState.recentCount >= 5) {
       throw new TooManyRequestsError(
         'Too many email-change verification requests. Please try again later.',
         3600,
@@ -917,6 +1244,8 @@ export class UserDashboardService {
         entityId: userId,
         metadata: {
           emailAccountActivity: input.emailAccountActivity,
+          emailDeliveryNotifications: input.emailDeliveryNotifications,
+          emailScheduleReminders: input.emailScheduleReminders,
         },
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
@@ -925,6 +1254,52 @@ export class UserDashboardService {
     );
 
     return serializeNotificationPreferences(updated);
+  }
+
+  async listInAppNotifications(params: { userId: string; page?: number; pageSize?: number }) {
+    if (!this.repo.listInAppNotifications) {
+      return {
+        items: [],
+        totalCount: 0,
+        page: params.page ?? 1,
+        pageSize: params.pageSize ?? 20,
+        totalPages: 1,
+        unreadCount: 0,
+      };
+    }
+
+    const result = await this.repo.listInAppNotifications({
+      userId: params.userId,
+      page: Math.max(1, params.page ?? 1),
+      pageSize: Math.min(Math.max(params.pageSize ?? 20, 1), 50),
+    });
+
+    return {
+      ...result,
+      items: result.items.map((item) => ({
+        id: item.id,
+        category: item.category,
+        title: item.title,
+        message: item.message,
+        metadata: item.metadata,
+        isRead: item.isRead,
+        readAt: item.readAt ? item.readAt.toISOString() : null,
+        createdAt: item.createdAt.toISOString(),
+      })),
+    };
+  }
+
+  async markInAppNotificationsRead(params: {
+    userId: string;
+    notificationId?: string;
+    markAll?: boolean;
+  }): Promise<{ updatedCount: number }> {
+    if (!this.repo.markInAppNotificationRead) {
+      return { updatedCount: 0 };
+    }
+
+    const updatedCount = await this.repo.markInAppNotificationRead(params);
+    return { updatedCount };
   }
 }
 

@@ -1,4 +1,5 @@
 import {
+  Archive,
   Ban,
   Bell,
   CheckCircle2,
@@ -72,6 +73,14 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
       path === ADMIN_ROUTES.USERS && new URLSearchParams(search).get('status') === 'SUSPENDED',
   },
   {
+    label: 'Unverified Users',
+    to: `${ADMIN_ROUTES.USERS}?status=EMAIL_VERIFICATION_PENDING`,
+    icon: <Clock className="h-4 w-4" />,
+    match: (path, search) =>
+      path === ADMIN_ROUTES.USERS &&
+      new URLSearchParams(search).get('status') === 'EMAIL_VERIFICATION_PENDING',
+  },
+  {
     label: 'Audit Logs',
     to: ADMIN_ROUTES.AUDIT_LOGS,
     icon: <FileSearch className="h-4 w-4" />,
@@ -82,6 +91,18 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
     to: ADMIN_ROUTES.MESSAGES,
     icon: <MessageSquareText className="h-4 w-4" />,
     match: (path) => path === ADMIN_ROUTES.MESSAGES,
+  },
+  {
+    label: 'Notifications',
+    to: ADMIN_ROUTES.NOTIFICATIONS,
+    icon: <Bell className="h-4 w-4" />,
+    match: (path) => path === ADMIN_ROUTES.NOTIFICATIONS,
+  },
+  {
+    label: 'Archived Records',
+    to: ADMIN_ROUTES.ARCHIVED,
+    icon: <Archive className="h-4 w-4" />,
+    match: (path) => path === ADMIN_ROUTES.ARCHIVED,
   },
   {
     label: 'Settings',
@@ -111,6 +132,12 @@ function getPageHeaderMeta(pathname: string, search: string): { title: string; c
   }
   if (pathname === ADMIN_ROUTES.MESSAGES) {
     return { title: 'Scheduled Messages', crumbs: ['Admin', 'Scheduled Messages'] };
+  }
+  if (pathname === ADMIN_ROUTES.NOTIFICATIONS) {
+    return { title: 'Notification Delivery History', crumbs: ['Admin', 'Notifications'] };
+  }
+  if (pathname === ADMIN_ROUTES.ARCHIVED) {
+    return { title: 'Archived Records & Restore', crumbs: ['Admin', 'Archived Records'] };
   }
   if (pathname === ADMIN_ROUTES.SETTINGS) {
     return { title: 'Platform Settings', crumbs: ['Admin', 'Settings'] };

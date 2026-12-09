@@ -14,12 +14,14 @@ import {
   defaultUserDashboardService,
   type UserDashboardService,
 } from './services/userDashboard.service';
+import type { UserDashboardRepository } from './repositories/userDashboard.repository';
 import { defaultWhatsAppService, type WhatsAppService } from './services/whatsapp.service';
 
 export function createApp(deps?: {
   authService?: AuthService;
   adminService?: AdminService;
   userDashboardService?: UserDashboardService;
+  userDashboardRepository?: Pick<UserDashboardRepository, 'recordBrevoWebhookEvents'>;
   whatsappService?: WhatsAppService;
   contactsService?: ContactsService;
   messagesService?: MessagesService;
@@ -46,13 +48,19 @@ export function createApp(deps?: {
   app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
   app.use(createSessionMiddleware(authService));
-  app.use(env.API_PREFIX, createApiRateLimiter());
+  app.use(
+    env.API_PREFIX,
+    createApiRateLimiter(env.RATE_LIMIT_MAX_REQUESTS, 'public_api', {
+      skipPaths: ['/health', '/health/ready'],
+    }),
+  );
   app.use(
     env.API_PREFIX,
     createApiRouter({
       authService,
       adminService,
       userDashboardService,
+      userDashboardRepository: deps?.userDashboardRepository,
       whatsappService,
       contactsService,
       messagesService,

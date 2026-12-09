@@ -365,3 +365,141 @@ export function buildEmailChangedNoticeEmail(params: {
     textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler login email was changed from ${params.oldEmail} to ${params.newEmail} and previous active sessions were revoked. If you did not authorize this change, contact support immediately.`,
   };
 }
+
+export function buildProfileChangeOtpEmail(params: {
+  fullName: string;
+  changeSummary: string;
+  otp: string;
+  expiryMinutes: number;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeSummary = escapeHtml(params.changeSummary);
+  const safeOtp = escapeHtml(params.otp);
+  const subject = 'Confirm your account profile update — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Verify Account Profile Update',
+      `<p>Hello ${safeName},</p>
+       <p>We received a request to update sensitive details on your <strong>WhatsApp Scheduler</strong> account (${safeSummary}). Enter this 6-digit verification code to confirm the change:</p>
+       <div style="margin:24px 0;padding:18px;border-radius:12px;background-color:#f0fdf4;border:1px solid #bbf7d0;text-align:center;">
+         <span style="font-size:30px;font-weight:700;letter-spacing:8px;color:#15803d;">${safeOtp}</span>
+       </div>
+       <p>This code expires in <strong>${params.expiryMinutes} minutes</strong> and can only be used once.</p>
+       <p style="font-size:13px;color:#b91c1c;">If you did not initiate this request, do not share this code and review your security settings immediately.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler verification code to confirm (${params.changeSummary}) is: ${params.otp}\n\nThis code expires in ${params.expiryMinutes} minutes and can only be used once.`,
+  };
+}
+
+export function buildProfileChangedNoticeEmail(params: {
+  fullName: string;
+  updatedFieldsSummary: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeSummary = escapeHtml(params.updatedFieldsSummary);
+  const subject = 'Account profile updated — WhatsApp Scheduler';
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Account Details Updated',
+      `<p>Hello ${safeName},</p>
+       <p>This security confirmation lets you know your <strong>WhatsApp Scheduler</strong> account details were updated (${safeSummary}) following OTP verification.</p>
+       <p style="font-size:13px;color:#b91c1c;">If you did not perform this change, please review your active sessions and password immediately.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour WhatsApp Scheduler account details were updated (${params.updatedFieldsSummary}) following OTP verification.`,
+  };
+}
+
+export function buildScheduledMessageSentEmail(params: {
+  fullName: string;
+  recipientName: string;
+  recipientPhoneE164: string;
+  metaMessageId: string;
+  sentAtIso: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeRecipient = escapeHtml(params.recipientName);
+  const safePhone = escapeHtml(params.recipientPhoneE164);
+  const safeMetaId = escapeHtml(params.metaMessageId);
+  const safeSentAt = escapeHtml(params.sentAtIso);
+  const subject = `WhatsApp message sent to ${params.recipientName} — WhatsApp Scheduler`;
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Scheduled WhatsApp Message Accepted by Meta',
+      `<p>Hello ${safeName},</p>
+       <p>Your scheduled WhatsApp message to <strong>${safeRecipient}</strong> (${safePhone}) was accepted by Official Meta WhatsApp Cloud API.</p>
+       <div style="margin:18px 0;padding:14px 16px;border-radius:10px;background-color:#f0fdf4;border:1px solid #bbf7d0;">
+         <p style="margin:0 0 6px;"><strong>Recipient:</strong> ${safeRecipient} (${safePhone})</p>
+         <p style="margin:0 0 6px;"><strong>Sent at (UTC):</strong> ${safeSentAt}</p>
+         <p style="margin:0;"><strong>Meta Message ID:</strong> ${safeMetaId}</p>
+       </div>
+       <p style="font-size:13px;color:#64748b;">Final Delivered / Read handset receipts will appear automatically in your Sent Messages history as Meta webhooks arrive.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour scheduled WhatsApp message to ${params.recipientName} (${params.recipientPhoneE164}) was accepted by Meta Cloud API at ${params.sentAtIso}.\nMeta Message ID: ${params.metaMessageId}`,
+  };
+}
+
+export function buildScheduledMessageFailedEmail(params: {
+  fullName: string;
+  recipientName: string;
+  recipientPhoneE164: string;
+  failureCode: string;
+  failureReason: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeRecipient = escapeHtml(params.recipientName);
+  const safePhone = escapeHtml(params.recipientPhoneE164);
+  const safeCode = escapeHtml(params.failureCode);
+  const safeReason = escapeHtml(params.failureReason);
+  const subject = `WhatsApp message delivery failed for ${params.recipientName} — WhatsApp Scheduler`;
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'Scheduled WhatsApp Delivery Alert',
+      `<p>Hello ${safeName},</p>
+       <p>Your scheduled WhatsApp message to <strong>${safeRecipient}</strong> (${safePhone}) could not be delivered.</p>
+       <div style="margin:18px 0;padding:14px 16px;border-radius:10px;background-color:#fef2f2;border:1px solid #fecaca;">
+         <p style="margin:0 0 6px;"><strong>Failure Code:</strong> ${safeCode}</p>
+         <p style="margin:0;"><strong>Reason:</strong> ${safeReason}</p>
+       </div>
+       <p>The original message record has been preserved permanently in your <strong>Failed Messages</strong> tab for inspection or retry.</p>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nYour scheduled WhatsApp message to ${params.recipientName} (${params.recipientPhoneE164}) failed.\nCode: ${params.failureCode}\nReason: ${params.failureReason}\n\nOpen the Failed Messages tab in your dashboard to review or retry.`,
+  };
+}
+
+export function buildScheduledMessageDeliveredEmail(params: {
+  fullName: string;
+  recipientName: string;
+  recipientPhoneE164: string;
+  metaMessageId: string;
+  deliveredAtIso: string;
+}): RenderedEmailTemplate {
+  const safeName = escapeHtml(params.fullName);
+  const safeRecipient = escapeHtml(params.recipientName);
+  const safePhone = escapeHtml(params.recipientPhoneE164);
+  const safeMetaId = escapeHtml(params.metaMessageId);
+  const safeDeliveredAt = escapeHtml(params.deliveredAtIso);
+  const subject = `WhatsApp message delivered to ${params.recipientName} — WhatsApp Scheduler`;
+
+  return {
+    subject,
+    htmlContent: wrapEmailLayout(
+      'WhatsApp Delivery Confirmed',
+      `<p>Hello ${safeName},</p>
+       <p>Meta WhatsApp Cloud API confirmed delivery of your scheduled message to <strong>${safeRecipient}</strong> (${safePhone}).</p>
+       <div style="margin:18px 0;padding:14px 16px;border-radius:10px;background-color:#f0fdf4;border:1px solid #bbf7d0;">
+         <p style="margin:0 0 6px;"><strong>Recipient:</strong> ${safeRecipient} (${safePhone})</p>
+         <p style="margin:0 0 6px;"><strong>Delivered at (UTC):</strong> ${safeDeliveredAt}</p>
+         <p style="margin:0;"><strong>Meta Message ID:</strong> ${safeMetaId}</p>
+       </div>`,
+    ),
+    textContent: `Hello ${params.fullName},\n\nMeta WhatsApp Cloud API confirmed delivery of your scheduled message to ${params.recipientName} (${params.recipientPhoneE164}) at ${params.deliveredAtIso}.\nMeta Message ID: ${params.metaMessageId}`,
+  };
+}

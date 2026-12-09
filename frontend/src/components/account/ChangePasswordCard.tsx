@@ -5,11 +5,17 @@ import { Controller, useForm } from 'react-hook-form';
 import { ApiClientError } from '../../api/client';
 import { OtpInput, PasswordInput, PasswordStrengthIndicator } from '../auth';
 import { Button, Card, CardHeader } from '../common';
-import { useChangeUserPassword, useRequestChangePasswordOtp } from '../../hooks/useUserDashboard';
+import {
+  useChangeUserPassword,
+  useRequestChangePasswordOtp,
+  useUserProfile,
+} from '../../hooks/useUserDashboard';
 import {
   type ChangePasswordFormValues,
   changePasswordSchema,
   changePasswordStepOneSchema,
+  setPasswordSchema,
+  setPasswordStepOneSchema,
 } from '../../schemas/accountSchemas';
 import type { RequestChangePasswordOtpResponse } from '../../types/userDashboard';
 
@@ -18,10 +24,16 @@ interface ChangePasswordCardProps {
   description?: string;
 }
 
-export function ChangePasswordCard({
-  title = 'Change Account Password',
-  description = 'Verify your current password and confirm a 6-digit email OTP before updating your password.',
-}: ChangePasswordCardProps) {
+export function ChangePasswordCard({ title, description }: ChangePasswordCardProps) {
+  const { data: profile } = useUserProfile();
+  const hasPassword = profile?.hasPassword ?? true;
+  const resolvedTitle = title ?? (hasPassword ? 'Change Account Password' : 'Set Account Password');
+  const resolvedDescription =
+    description ??
+    (hasPassword
+      ? 'Verify your current password and confirm a 6-digit email OTP before updating your password.'
+      : 'Your account signed in with Google. Confirm a 6-digit email OTP to set a password.');
+
   const requestChangeOtp = useRequestChangePasswordOtp();
   const changePassword = useChangeUserPassword();
 
@@ -38,6 +50,14 @@ export function ChangePasswordCard({
     return () => window.clearInterval(timer);
   }, [cooldownSeconds]);
 
+  const activeSchema = otpChallenge
+    ? hasPassword
+      ? changePasswordSchema
+      : setPasswordSchema
+    : hasPassword
+      ? changePasswordStepOneSchema
+      : setPasswordStepOneSchema;
+
   const {
     control,
     register,
@@ -47,9 +67,7 @@ export function ChangePasswordCard({
     reset,
     formState: { errors },
   } = useForm<ChangePasswordFormValues>({
-    resolver: zodResolver(
-      otpChallenge ? changePasswordSchema : changePasswordStepOneSchema,
-    ) as never,
+    resolver: zodResolver(activeSchema) as never,
     defaultValues: {
       currentPassword: '',
       otp: '',
@@ -128,7 +146,7 @@ export function ChangePasswordCard({
 
   return (
     <Card>
-      <CardHeader title={title} description={description} />
+      <CardHeader title={resolvedTitle} description={resolvedDescription} />
 
       <form onSubmit={(e) => void handleSubmit(onSubmit)(e)} className="space-y-4" noValidate>
         {passwordError && (
@@ -141,14 +159,21 @@ export function ChangePasswordCard({
         )}
 
         <div className="max-w-md space-y-4">
-          <PasswordInput
-            label="Current password"
-            autoComplete="current-password"
-            placeholder="Enter your current password"
-            disabled={Boolean(otpChallenge)}
-            error={errors.currentPassword?.message}
-            {...register('currentPassword')}
-          />
+          {hasPassword ? (
+            <PasswordInput
+              label="Current password"
+              autoComplete="current-password"
+              placeholder="Enter your current password"
+              disabled={Boolean(otpChallenge)}
+              error={errors.currentPassword?.message}
+              {...register('currentPassword')}
+            />
+          ) : (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+              Google Sign-In account detected: no existing password is required before email OTP
+              verification.
+            </div>
+          )}
 
           <div className="space-y-2">
             <PasswordInput

@@ -27,9 +27,21 @@ export interface ContactItem {
   optOutAt: string | null;
   optOutReason: string | null;
   isActive: boolean;
+  archivedAt?: string | null;
+  archivedBy?: string | null;
+  archivedByName?: string | null;
+  archiveReason?: string | null;
   tags: Array<{ id: string; name: string }>;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PaginatedArchivedContactsResponse {
+  items: ContactItem[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
 }
 
 export interface ContactStats {

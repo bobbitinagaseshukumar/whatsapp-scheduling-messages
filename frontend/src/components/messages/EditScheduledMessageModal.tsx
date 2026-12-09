@@ -43,6 +43,7 @@ export function EditScheduledMessageModal({
   const [scheduledDate, setScheduledDate] = useState('');
   const [scheduledTime, setScheduledTime] = useState('');
   const [messageBody, setMessageBody] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!message) return;
@@ -52,20 +53,34 @@ export function EditScheduledMessageModal({
     setScheduledDate(localParts.date);
     setScheduledTime(localParts.time);
     setMessageBody(message.renderedBody);
+    setEditError(null);
   }, [message]);
 
   const handleSave = async () => {
     if (!message) return;
-    await editMutation.mutateAsync({
-      id: message.id,
-      payload: {
-        scheduledDate,
-        scheduledTime,
-        timezone,
-        ...(message.messageType === 'SESSION_TEXT' ? { messageBody } : {}),
-      },
-    });
-    onClose();
+    setEditError(null);
+    if (!scheduledDate || !scheduledTime) {
+      setEditError('Select both date and time before saving.');
+      return;
+    }
+    try {
+      await editMutation.mutateAsync({
+        id: message.id,
+        payload: {
+          scheduledDate,
+          scheduledTime,
+          timezone,
+          ...(message.messageType === 'SESSION_TEXT' ? { messageBody } : {}),
+        },
+      });
+      onClose();
+    } catch (error) {
+      setEditError(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not update scheduled message.',
+      );
+    }
   };
 
   return (
@@ -92,6 +107,14 @@ export function EditScheduledMessageModal({
       }
     >
       <div className="space-y-4">
+        {editError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+          >
+            {editError}
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Input
             label="Scheduled Date"

@@ -19,23 +19,24 @@ export function createAuthRouter(authService: AuthService = defaultAuthService):
   const router = Router();
   const controller = createAuthController(authService);
   const csrfMiddleware = createCsrfMiddleware(authService);
-  const strictAuthLimiter = createApiRateLimiter(20);
+  const strictAuthLimiter = createApiRateLimiter(20, 'auth');
+  const strictOtpLimiter = createApiRateLimiter(20, 'otp');
 
   router.post(
     '/register',
-    strictAuthLimiter,
+    strictOtpLimiter,
     validateRequest({ body: registerBodySchema }),
     controller.register,
   );
   router.post(
     '/verify-email',
-    strictAuthLimiter,
+    strictOtpLimiter,
     validateRequest({ body: verifyEmailBodySchema }),
     controller.verifyEmail,
   );
   router.post(
     '/resend-verification',
-    strictAuthLimiter,
+    strictOtpLimiter,
     validateRequest({ body: resendVerificationBodySchema }),
     controller.resendVerification,
   );
@@ -62,13 +63,13 @@ export function createAuthRouter(authService: AuthService = defaultAuthService):
   router.get('/account-status', controller.accountStatus);
   router.post(
     '/forgot-password',
-    strictAuthLimiter,
+    strictOtpLimiter,
     validateRequest({ body: forgotPasswordBodySchema }),
     controller.forgotPassword,
   );
   router.post(
     '/reset-password',
-    strictAuthLimiter,
+    strictOtpLimiter,
     validateRequest({ body: resetPasswordBodySchema }),
     controller.resetPassword,
   );

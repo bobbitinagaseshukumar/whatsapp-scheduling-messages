@@ -1,4 +1,4 @@
-import { CheckCircle2, Eye, Search, Trash2, XCircle } from 'lucide-react';
+import { Archive, CheckCircle2, Eye, Search, XCircle } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -22,10 +22,11 @@ import { ADMIN_ROUTES } from '../../constants/routes';
 import {
   useAdminApprovals,
   useApproveRegistrationMutation,
-  useDeleteApprovalMutation,
-  usePurgeApprovalsMutation,
+  useArchiveApprovalMutation,
+  useBulkArchiveApprovalsMutation,
   useRejectRegistrationMutation,
 } from '../../hooks/useAdmin';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import type { AdminApprovalItem } from '../../types/admin';
 import { cn } from '../../utils/cn';
@@ -35,11 +36,12 @@ type ApprovalFilterStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'ALL';
 export function AdminApprovalsPage() {
   usePageMeta({
     title: 'Registration Approvals — Admin Portal',
-    description: 'Review, approve, or reject verified registration requests.',
+    description: 'Review, approve, reject, or archive verified registration requests.',
   });
 
   const [statusFilter, setStatusFilter] = useState<ApprovalFilterStatus>('PENDING');
   const [searchInput, setSearchInput] = useState('');
+  const debouncedSearch = useDebouncedValue(searchInput, 250);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
@@ -47,32 +49,41 @@ export function AdminApprovalsPage() {
     mode: Extract<AdminActionMode, 'approve' | 'reject'>;
     item: AdminApprovalItem;
   } | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<
+  const [archiveTarget, setArchiveTarget] = useState<
     | { mode: 'single'; item: AdminApprovalItem }
-    | { mode: 'purge'; status: 'REVIEWED' | 'ALL'; title: string; description: string }
+    | { mode: 'bulk'; status: 'REVIEWED' | 'ALL'; title: string; description: string }
     | null
   >(null);
+  const [archiveReason, setArchiveReason] = useState('');
 
   const approvalsQuery = useAdminApprovals({
     status: statusFilter,
-    search: searchInput.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
     page,
     pageSize,
   });
 
   const approveMutation = useApproveRegistrationMutation();
   const rejectMutation = useRejectRegistrationMutation();
-  const deleteApprovalMutation = useDeleteApprovalMutation();
-  const purgeApprovalsMutation = usePurgeApprovalsMutation();
+  const archiveApprovalMutation = useArchiveApprovalMutation();
+  const bulkArchiveApprovalsMutation = useBulkArchiveApprovalsMutation();
 
-  const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
-    if (deleteTarget.mode === 'single') {
-      await deleteApprovalMutation.mutateAsync(deleteTarget.item.approvalId);
+  const handleConfirmArchive = async () => {
+    if (!archiveTarget) return;
+    const reason = archiveReason.trim() || undefined;
+    if (archiveTarget.mode === 'single') {
+      await archiveApprovalMutation.mutateAsync({
+        approvalId: archiveTarget.item.approvalId,
+        reason,
+      });
     } else {
-      await purgeApprovalsMutation.mutateAsync(deleteTarget.status);
+      await bulkArchiveApprovalsMutation.mutateAsync({
+        status: archiveTarget.status,
+        reason,
+      });
     }
-    setDeleteTarget(null);
+    setArchiveReason('');
+    setArchiveTarget(null);
   };
 
   const handleConfirm = async (payload: { reason?: string; internalNote?: string }) => {
@@ -169,10 +180,10 @@ export function AdminApprovalsPage() {
             type="button"
             variant="outline"
             size="sm"
-            leftIcon={<Trash2 className="h-3.5 w-3.5 text-rose-600" />}
-            onClick={() => setDeleteTarget({ mode: 'single', item: row })}
+            leftIcon={<Archive className="h-3.5 w-3.5 text-rose-600" />}
+            onClick={() => setArchiveTarget({ mode: 'single', item: row })}
           >
-            Delete
+            Archive
           </Button>
         </div>
       ),
@@ -218,18 +229,18 @@ export function AdminApprovalsPage() {
               type="button"
               variant="outline"
               size="sm"
-              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+              leftIcon={<Archive className="h-3.5 w-3.5" />}
               onClick={() =>
-                setDeleteTarget({
-                  mode: 'purge',
+                setArchiveTarget({
+                  mode: 'bulk',
                   status: 'REVIEWED',
-                  title: 'Clear Reviewed Applications',
+                  title: 'Archive Reviewed Applications',
                   description:
-                    'Deletes all APPROVED and REJECTED approval application records from the database to save storage.',
+                    'Reversibly archives all APPROVED and REJECTED approval records out of the active queue. You can restore any record later from Archived Records.',
                 })
               }
             >
-              Clear Reviewed
+              Archive Reviewed
             </Button>
             <div className="relative w-full sm:w-72">
               <Search className="pointer-events-none absolute top-3 left-3 h-4 w-4 text-slate-400" />
@@ -313,47 +324,63 @@ export function AdminApprovalsPage() {
         />
       )}
 
-      {deleteTarget && (
+      {archiveTarget && (
         <Modal
           isOpen
           onClose={() => {
-            if (!deleteApprovalMutation.isPending && !purgeApprovalsMutation.isPending) {
-              setDeleteTarget(null);
+            if (!archiveApprovalMutation.isPending && !bulkArchiveApprovalsMutation.isPending) {
+              setArchiveReason('');
+              setArchiveTarget(null);
             }
           }}
           title={
-            deleteTarget.mode === 'single' ? 'Delete Approval Application' : deleteTarget.title
+            archiveTarget.mode === 'single' ? 'Archive Approval Application' : archiveTarget.title
           }
           description={
-            deleteTarget.mode === 'single'
-              ? `Permanently delete the ${deleteTarget.item.approvalStatus} approval record for ${deleteTarget.item.fullName} (${deleteTarget.item.email})?`
-              : deleteTarget.description
+            archiveTarget.mode === 'single'
+              ? `Reversibly archive the ${archiveTarget.item.approvalStatus} approval record for ${archiveTarget.item.fullName} (${archiveTarget.item.email})?`
+              : archiveTarget.description
           }
           footer={
             <>
               <Button
                 type="button"
                 variant="outline"
-                disabled={deleteApprovalMutation.isPending || purgeApprovalsMutation.isPending}
-                onClick={() => setDeleteTarget(null)}
+                disabled={
+                  archiveApprovalMutation.isPending || bulkArchiveApprovalsMutation.isPending
+                }
+                onClick={() => {
+                  setArchiveReason('');
+                  setArchiveTarget(null);
+                }}
               >
                 Cancel
               </Button>
               <Button
                 type="button"
                 variant="danger"
-                isLoading={deleteApprovalMutation.isPending || purgeApprovalsMutation.isPending}
-                onClick={() => void handleConfirmDelete()}
+                isLoading={
+                  archiveApprovalMutation.isPending || bulkArchiveApprovalsMutation.isPending
+                }
+                onClick={() => void handleConfirmArchive()}
               >
-                Confirm Delete
+                Confirm Archive
               </Button>
             </>
           }
         >
-          <p className="text-sm text-slate-600">
-            Removing completed approval records reduces database storage while preserving the user
-            account status.
-          </p>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-600">
+              Archived approval applications are preserved in PostgreSQL and excluded from active
+              review queues. You can restore them anytime from the Archived Records tab.
+            </p>
+            <Input
+              label="Archive reason (optional)"
+              placeholder="e.g. Completed historical application cleanup"
+              value={archiveReason}
+              onChange={(e) => setArchiveReason(e.target.value)}
+            />
+          </div>
         </Modal>
       )}
     </div>

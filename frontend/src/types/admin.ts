@@ -14,6 +14,10 @@ export interface AdminApprovalItem {
   userId: string;
   fullName: string;
   email: string;
+  authProvider?: 'LOCAL' | 'FIREBASE' | 'HYBRID';
+  firebaseUid?: string | null;
+  phoneE164?: string | null;
+  phoneVerified?: boolean;
   emailVerified: boolean;
   emailVerifiedAt: string | null;
   accountStatus: AccountStatus;
@@ -32,6 +36,12 @@ export interface AdminUserListItem {
   fullName: string;
   email: string;
   role: UserRole;
+  authProvider?: 'LOCAL' | 'FIREBASE' | 'HYBRID';
+  firebaseUid?: string | null;
+  phoneE164?: string | null;
+  phoneVerified?: boolean;
+  whatsappConnectionStatus?: string | null;
+  whatsappPhoneNumber?: string | null;
   emailVerified: boolean;
   accountStatus: AccountStatus;
   lastLoginAt: string | null;
@@ -126,7 +136,61 @@ export interface AdminScheduledMessageItem {
   createdAt: string;
 }
 
-export interface AdminDeleteCountResponse {
-  deletedCount: number;
+export interface ArchivedRecordMeta {
+  archivedAt: string;
+  archivedBy: string | null;
+  archivedByName: string | null;
+  archivedByEmail: string | null;
+  archiveReason: string | null;
+}
+
+export type AdminArchivedUserItem = AdminUserListItem & ArchivedRecordMeta;
+export type AdminArchivedApprovalItem = AdminApprovalItem & ArchivedRecordMeta;
+export type AdminArchivedMessageItem = AdminScheduledMessageItem & ArchivedRecordMeta;
+
+export interface AdminArchivedContactItem extends ArchivedRecordMeta {
+  id: string;
+  userId: string;
+  userFullName: string | null;
+  userEmail: string;
+  fullName: string;
+  phoneE164: string;
+  consentStatus: string;
+  validationStatus: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminArchivedCountResponse {
+  archivedCount: number;
   message: string;
+}
+
+export interface AdminNotificationLogItem {
+  id: string;
+  userId: string | null;
+  recipientEmail: string;
+  recipientName: string | null;
+  category: string;
+  provider: string;
+  providerMessageId: string | null;
+  status: string;
+  providerEventStatus: string | null;
+  errorMessage: string | null;
+  attemptCount: number;
+  relatedEntityType: string | null;
+  relatedEntityId: string | null;
+  deliveredAt: string | null;
+  bouncedAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminNotificationsResponse extends PaginatedAdminResponse<AdminNotificationLogItem> {
+  summary: {
+    sentCount: number;
+    failedCount: number;
+    deliveredCount: number;
+    bouncedCount: number;
+  };
 }

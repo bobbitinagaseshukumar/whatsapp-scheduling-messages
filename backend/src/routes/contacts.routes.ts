@@ -7,6 +7,7 @@ import { validateRequest } from '../middleware/validateRequest';
 import { defaultAuthService, type AuthService } from '../services/auth.service';
 import { defaultContactsService, type ContactsService } from '../services/contacts.service';
 import {
+  archiveContactBodySchema,
   assignContactTagsBodySchema,
   checkRecipientEligibilityBodySchema,
   contactAndTagParamSchema,
@@ -14,6 +15,7 @@ import {
   createContactBodySchema,
   importContactsBodySchema,
   importJobIdParamSchema,
+  listArchivedContactsQuerySchema,
   listConsentEventsQuerySchema,
   listContactsQuerySchema,
   optInConsentBodySchema,
@@ -92,7 +94,12 @@ export function createContactsRouter(deps?: {
     controller.listConsentEvents,
   );
 
-  // Contacts CRUD, tag assignment, and explicit WhatsApp consent workflows
+  // Contacts CRUD, reversible archiving, tag assignment, and explicit WhatsApp consent workflows
+  router.get(
+    '/archived',
+    validateRequest({ query: listArchivedContactsQuerySchema }),
+    controller.listArchivedContacts,
+  );
   router.get('/', validateRequest({ query: listContactsQuerySchema }), controller.listContacts);
   router.post(
     '/',
@@ -114,12 +121,19 @@ export function createContactsRouter(deps?: {
     validateRequest({ params: contactIdParamSchema, body: updateContactBodySchema }),
     controller.updateContact,
   );
-  router.delete(
-    '/:contactId',
+  router.post(
+    '/:contactId/archive',
+    mutationLimiter,
+    csrfMiddleware,
+    validateRequest({ params: contactIdParamSchema, body: archiveContactBodySchema }),
+    controller.archiveContact,
+  );
+  router.post(
+    '/:contactId/restore',
     mutationLimiter,
     csrfMiddleware,
     validateRequest({ params: contactIdParamSchema }),
-    controller.deleteContact,
+    controller.restoreContact,
   );
 
   router.post(

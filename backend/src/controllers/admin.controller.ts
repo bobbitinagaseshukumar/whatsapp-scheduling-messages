@@ -10,15 +10,18 @@ import { getBaseCookieOptions, getRequestMeta } from '../utils/cookies';
 import type {
   AdminMessagesQuery,
   ApproveRegistrationInput,
+  ArchiveRecordBodyInput,
   AuditLoggingToggleInput,
-  DeleteAdminMessagesQuery,
-  DeleteApprovalsQuery,
-  DeleteAuditLogsQuery,
+  BulkArchiveApprovalsInput,
+  BulkArchiveMessagesInput,
+  ListAdminNotificationsQuery,
   ListApprovalsQuery,
+  ListArchivedRecordsQuery,
   ListAuditLogsQuery,
   ListUsersQuery,
   ReactivateUserInput,
   RejectRegistrationInput,
+  RestoreRecordBodyInput,
   SuspendUserInput,
 } from '../validators/admin.validator';
 import type {
@@ -280,35 +283,27 @@ export function createAdminController(adminService: AdminService = defaultAdminS
       }
     },
 
-    deleteAuditLog: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    listArchivedApprovals: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
       try {
-        const outcome = await adminService.deleteAuditLog({
-          logId: req.params.logId,
-          actor: req.actor!,
-        });
-        res.status(200).json({ success: true, data: outcome });
+        const query = req.query as unknown as ListArchivedRecordsQuery;
+        const result = await adminService.listArchivedApprovals(query);
+        res.status(200).json({ success: true, data: result });
       } catch (error) {
         next(error);
       }
     },
 
-    purgeAuditLogs: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    archiveApproval: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
-        const outcome = await adminService.purgeAuditLogs({
-          query: req.query as unknown as DeleteAuditLogsQuery,
-          actor: req.actor!,
-        });
-        res.status(200).json({ success: true, data: outcome });
-      } catch (error) {
-        next(error);
-      }
-    },
-
-    deleteApproval: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-      try {
-        const outcome = await adminService.deleteApproval({
+        const body = (req.body ?? {}) as ArchiveRecordBodyInput;
+        const outcome = await adminService.archiveApproval({
           approvalId: req.params.approvalId,
           actor: req.actor!,
+          input: body,
           meta: getRequestMeta(req),
         });
         res.status(200).json({ success: true, data: outcome });
@@ -317,10 +312,15 @@ export function createAdminController(adminService: AdminService = defaultAdminS
       }
     },
 
-    purgeApprovals: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    bulkArchiveApprovals: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
       try {
-        const outcome = await adminService.purgeApprovals({
-          query: req.query as unknown as DeleteApprovalsQuery,
+        const body = (req.body ?? { status: 'REVIEWED' }) as BulkArchiveApprovalsInput;
+        const outcome = await adminService.bulkArchiveApprovals({
+          input: body,
           actor: req.actor!,
           meta: getRequestMeta(req),
         });
@@ -330,11 +330,53 @@ export function createAdminController(adminService: AdminService = defaultAdminS
       }
     },
 
-    deleteUser: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    restoreApproval: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
-        const outcome = await adminService.deleteUser({
+        const body = (req.body ?? {}) as RestoreRecordBodyInput;
+        const outcome = await adminService.restoreApproval({
+          approvalId: req.params.approvalId,
+          actor: req.actor!,
+          input: body,
+          meta: getRequestMeta(req),
+        });
+        res.status(200).json({ success: true, data: outcome });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listArchivedUsers: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const query = req.query as unknown as ListArchivedRecordsQuery;
+        const result = await adminService.listArchivedUsers(query);
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    archiveUser: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const body = (req.body ?? {}) as ArchiveRecordBodyInput;
+        const outcome = await adminService.archiveUser({
           targetUserId: req.params.userId,
           actor: req.actor!,
+          input: body,
+          meta: getRequestMeta(req),
+        });
+        res.status(200).json({ success: true, data: outcome });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    restoreUser: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const body = (req.body ?? {}) as RestoreRecordBodyInput;
+        const outcome = await adminService.restoreUser({
+          targetUserId: req.params.userId,
+          actor: req.actor!,
+          input: body,
           meta: getRequestMeta(req),
         });
         res.status(200).json({ success: true, data: outcome });
@@ -357,14 +399,48 @@ export function createAdminController(adminService: AdminService = defaultAdminS
       }
     },
 
-    deleteScheduledMessage: async (
+    listArchivedScheduledMessages: async (
       req: Request,
       res: Response,
       next: NextFunction,
     ): Promise<void> => {
       try {
-        const outcome = await adminService.deleteScheduledMessage({
+        const query = req.query as unknown as ListArchivedRecordsQuery;
+        const result = await adminService.listArchivedScheduledMessages(query);
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    archiveScheduledMessage: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const body = (req.body ?? {}) as ArchiveRecordBodyInput;
+        const outcome = await adminService.archiveScheduledMessage({
           messageId: req.params.messageId,
+          actor: req.actor!,
+          input: body,
+          meta: getRequestMeta(req),
+        });
+        res.status(200).json({ success: true, data: outcome });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    bulkArchiveScheduledMessages: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const body = (req.body ?? { status: 'SENT' }) as BulkArchiveMessagesInput;
+        const outcome = await adminService.bulkArchiveScheduledMessages({
+          input: body,
           actor: req.actor!,
           meta: getRequestMeta(req),
         });
@@ -374,18 +450,72 @@ export function createAdminController(adminService: AdminService = defaultAdminS
       }
     },
 
-    purgeScheduledMessages: async (
+    restoreScheduledMessage: async (
       req: Request,
       res: Response,
       next: NextFunction,
     ): Promise<void> => {
       try {
-        const outcome = await adminService.purgeScheduledMessages({
-          query: req.query as unknown as DeleteAdminMessagesQuery,
+        const body = (req.body ?? {}) as RestoreRecordBodyInput;
+        const outcome = await adminService.restoreScheduledMessage({
+          messageId: req.params.messageId,
+          actor: req.actor!,
+          input: body,
+          meta: getRequestMeta(req),
+        });
+        res.status(200).json({ success: true, data: outcome });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listArchivedContacts: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const query = req.query as unknown as ListArchivedRecordsQuery;
+        const result = await adminService.listArchivedContacts(query);
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    archiveContact: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const body = (req.body ?? {}) as ArchiveRecordBodyInput;
+        const outcome = await adminService.archiveContact({
+          contactId: req.params.contactId,
+          actor: req.actor!,
+          input: body,
+          meta: getRequestMeta(req),
+        });
+        res.status(200).json({ success: true, data: outcome });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    restoreContact: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const outcome = await adminService.restoreContact({
+          contactId: req.params.contactId,
           actor: req.actor!,
           meta: getRequestMeta(req),
         });
         res.status(200).json({ success: true, data: outcome });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listNotifications: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const query = req.query as unknown as ListAdminNotificationsQuery;
+        const result = await adminService.listNotifications(query);
+        res.status(200).json({ success: true, data: result });
       } catch (error) {
         next(error);
       }

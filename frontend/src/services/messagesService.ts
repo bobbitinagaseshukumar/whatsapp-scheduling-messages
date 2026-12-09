@@ -5,10 +5,12 @@ import type {
   EditMessagePayload,
   EligibilityCheckResponse,
   IneligibleRecipient,
+  ListArchivedUserMessagesResponse,
   ListMessagesResponse,
   MessageType,
   SafeDraftCampaignItem,
   SafeMessageTemplateItem,
+  SafeScheduledMessageDetailsItem,
   SafeScheduledMessageItem,
   ScheduleMessagePayload,
 } from '../types/messages';
@@ -111,6 +113,15 @@ export const messagesService = {
     return res.data;
   },
 
+  async getMessageDetails(
+    id: string,
+  ): Promise<{ item: SafeScheduledMessageDetailsItem | SafeDraftCampaignItem }> {
+    const res = await apiRequest<{ item: SafeScheduledMessageDetailsItem | SafeDraftCampaignItem }>(
+      `/messages/${encodeURIComponent(id)}`,
+    );
+    return res.data;
+  },
+
   async editMessage(
     id: string,
     payload: EditMessagePayload,
@@ -127,11 +138,11 @@ export const messagesService = {
     return res.data;
   },
 
-  async deleteDraft(id: string, csrfToken: string): Promise<{ deleted: true; id: string }> {
-    const res = await apiRequest<{ deleted: true; id: string }>(
-      `/messages/${encodeURIComponent(id)}`,
+  async archiveDraft(id: string, csrfToken: string): Promise<{ archived: true; id: string }> {
+    const res = await apiRequest<{ archived: true; id: string }>(
+      `/messages/${encodeURIComponent(id)}/archive`,
       {
-        method: 'DELETE',
+        method: 'POST',
         csrfToken,
       },
     );
@@ -158,6 +169,35 @@ export const messagesService = {
   ): Promise<{ message: SafeScheduledMessageItem }> {
     const res = await apiRequest<{ message: SafeScheduledMessageItem }>(
       `/messages/${encodeURIComponent(id)}/retry`,
+      {
+        method: 'POST',
+        csrfToken,
+      },
+    );
+    return res.data;
+  },
+
+  async listArchived(params?: {
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<ListArchivedUserMessagesResponse> {
+    const qs = new URLSearchParams({
+      page: String(params?.page ?? 1),
+      pageSize: String(params?.pageSize ?? 20),
+    });
+    if (params?.search && params.search.trim()) {
+      qs.set('search', params.search.trim());
+    }
+    const res = await apiRequest<ListArchivedUserMessagesResponse>(
+      `/messages/archived?${qs.toString()}`,
+    );
+    return res.data;
+  },
+
+  async restoreArchived(id: string, csrfToken: string): Promise<{ restored: true; id: string }> {
+    const res = await apiRequest<{ restored: true; id: string }>(
+      `/messages/${encodeURIComponent(id)}/restore`,
       {
         method: 'POST',
         csrfToken,

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Button, Modal } from '../common';
 import { adminInternalNoteSchema, adminReasonSchema } from '../../schemas/adminSchemas';
 
-export type AdminActionMode = 'approve' | 'reject' | 'suspend' | 'reactivate' | 'delete_user';
+export type AdminActionMode = 'approve' | 'reject' | 'suspend' | 'reactivate' | 'archive_user';
 
 const ACTION_COPY: Record<
   AdminActionMode,
@@ -12,6 +12,7 @@ const ACTION_COPY: Record<
     confirmLabel: string;
     buttonVariant: 'primary' | 'danger';
     requireReason: boolean;
+    allowOptionalReason?: boolean;
     reasonLabel?: string;
     reasonPlaceholder?: string;
   }
@@ -51,13 +52,16 @@ const ACTION_COPY: Record<
     buttonVariant: 'primary',
     requireReason: false,
   },
-  delete_user: {
-    title: 'Permanently Delete User Data',
+  archive_user: {
+    title: 'Archive User Account',
     description:
-      'Permanently deletes this blocked/unapproved account and all its scheduled messages, contacts, delivery logs, and approvals from the database. This action cannot be undone.',
-    confirmLabel: 'Delete Permanently',
+      'Reversibly archives this blocked/unapproved account, revokes sessions, halts queued dispatches, and preserves all message history, recipients, contacts, consent logs, and audit history. You can restore the user from Archived Records.',
+    confirmLabel: 'Confirm Archive',
     buttonVariant: 'danger',
     requireReason: false,
+    allowOptionalReason: true,
+    reasonLabel: 'Archive reason (optional)',
+    reasonPlaceholder: 'Explain why this account is being archived...',
   },
 };
 
@@ -112,7 +116,8 @@ export function ConfirmAdminActionModal({
     }
 
     await onConfirm({
-      reason: copy.requireReason ? reason.trim() : undefined,
+      reason:
+        copy.requireReason || copy.allowOptionalReason ? reason.trim() || undefined : undefined,
       internalNote: internalNote.trim() || undefined,
     });
     setReason('');
@@ -156,7 +161,7 @@ export function ConfirmAdminActionModal({
           </div>
         )}
 
-        {copy.requireReason && (
+        {(copy.requireReason || copy.allowOptionalReason) && (
           <div className="flex flex-col gap-1.5">
             <label htmlFor="admin-action-reason" className="text-sm font-medium text-navy-900">
               {copy.reasonLabel}

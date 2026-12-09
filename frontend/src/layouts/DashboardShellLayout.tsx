@@ -1,11 +1,11 @@
 import {
   Activity,
+  Archive,
   Bell,
   CalendarDays,
   ChevronRight,
   HelpCircle,
   LayoutDashboard,
-  Lock,
   LogOut,
   Menu,
   MessageSquarePlus,
@@ -30,11 +30,6 @@ interface NavLinkItem {
   match: (pathname: string) => boolean;
 }
 
-interface UpcomingFeatureItem {
-  label: string;
-  icon: ReactNode;
-}
-
 const WORKSPACE_NAV_ITEMS: NavLinkItem[] = [
   {
     label: 'Overview',
@@ -52,19 +47,32 @@ const WORKSPACE_NAV_ITEMS: NavLinkItem[] = [
     label: 'Contacts',
     to: USER_ROUTES.CONTACTS,
     icon: <Users className="h-4 w-4" />,
-    match: (pathname) => pathname === USER_ROUTES.CONTACTS,
+    match: (pathname) => pathname === USER_ROUTES.CONTACTS || pathname === USER_ROUTES.GROUPS,
   },
   {
     label: 'Messages',
     to: USER_ROUTES.MESSAGES,
     icon: <MessageSquarePlus className="h-4 w-4" />,
-    match: (pathname) => pathname.startsWith(USER_ROUTES.MESSAGES),
+    match: (pathname) =>
+      pathname.startsWith(USER_ROUTES.MESSAGES) || pathname === USER_ROUTES.TEMPLATES,
+  },
+  {
+    label: 'Calendar',
+    to: USER_ROUTES.CALENDAR,
+    icon: <CalendarDays className="h-4 w-4" />,
+    match: (pathname) => pathname === USER_ROUTES.CALENDAR,
   },
   {
     label: 'Activity Log',
     to: USER_ROUTES.ACTIVITY,
     icon: <Activity className="h-4 w-4" />,
     match: (pathname) => pathname === USER_ROUTES.ACTIVITY,
+  },
+  {
+    label: 'Archived Records',
+    to: USER_ROUTES.ARCHIVED,
+    icon: <Archive className="h-4 w-4" />,
+    match: (pathname) => pathname === USER_ROUTES.ARCHIVED,
   },
 ];
 
@@ -95,13 +103,6 @@ const ACCOUNT_NAV_ITEMS: NavLinkItem[] = [
   },
 ];
 
-const UPCOMING_MODULE_ITEMS: UpcomingFeatureItem[] = [
-  {
-    label: 'Calendar',
-    icon: <CalendarDays className="h-4 w-4" />,
-  },
-];
-
 function getUserPageHeaderMeta(pathname: string): { title: string; crumbs: string[] } {
   if (pathname === USER_ROUTES.DASHBOARD || pathname === USER_ROUTES.OVERVIEW) {
     return { title: 'User Dashboard Overview', crumbs: ['Dashboard', 'Overview'] };
@@ -115,14 +116,23 @@ function getUserPageHeaderMeta(pathname: string): { title: string; crumbs: strin
   if (pathname.startsWith(USER_ROUTES.MESSAGES)) {
     return { title: 'Messages & Scheduling', crumbs: ['Dashboard', 'Messages'] };
   }
-  if (pathname === USER_ROUTES.ACCOUNT || pathname === USER_ROUTES.SETTINGS) {
+  if (pathname === USER_ROUTES.CALENDAR) {
+    return { title: 'Schedule Calendar', crumbs: ['Dashboard', 'Calendar'] };
+  }
+  if (pathname === USER_ROUTES.ACCOUNT) {
     return { title: 'Account Settings', crumbs: ['Dashboard', 'Account Settings'] };
+  }
+  if (pathname === USER_ROUTES.SETTINGS) {
+    return { title: 'Workspace Settings', crumbs: ['Dashboard', 'Settings'] };
+  }
+  if (pathname === USER_ROUTES.ARCHIVED) {
+    return { title: 'Archived Records & Restore', crumbs: ['Dashboard', 'Archived Records'] };
   }
   if (pathname === USER_ROUTES.SECURITY) {
     return { title: 'Security & Active Sessions', crumbs: ['Dashboard', 'Security'] };
   }
   if (pathname === USER_ROUTES.NOTIFICATIONS) {
-    return { title: 'Notification Preferences', crumbs: ['Dashboard', 'Notifications'] };
+    return { title: 'Notifications & Alerts', crumbs: ['Dashboard', 'Notifications'] };
   }
   if (pathname === USER_ROUTES.ACTIVITY) {
     return { title: 'Account Activity Log', crumbs: ['Dashboard', 'Activity Log'] };
@@ -176,31 +186,6 @@ function SidebarNavContent({
           Account &amp; Security
         </p>
         <div className="space-y-1">{renderSectionLinks(ACCOUNT_NAV_ITEMS)}</div>
-      </div>
-
-      <div>
-        <p className="mb-2 px-3 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-          WhatsApp Modules
-        </p>
-        <div className="space-y-1">
-          {UPCOMING_MODULE_ITEMS.map((item) => (
-            <div
-              key={item.label}
-              aria-disabled="true"
-              title="Available in upcoming WhatsApp onboarding release"
-              className="flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium text-slate-400 select-none"
-            >
-              <span className="flex items-center gap-3 truncate">
-                {item.icon}
-                <span className="truncate">{item.label}</span>
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-500">
-                <Lock className="h-2.5 w-2.5" />
-                Soon
-              </span>
-            </div>
-          ))}
-        </div>
       </div>
     </div>
   );

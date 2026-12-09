@@ -11,6 +11,9 @@
     "bootstrap:admin": "tsx src/scripts/bootstrapAdmin.ts",
     "db:migrate": "tsx src/scripts/runMigrations.ts",
     "db:migrate:status": "tsx src/scripts/runMigrations.ts --status",
+    "db:backup": "tsx src/scripts/backupDatabase.ts",
+    "db:verify-backup": "tsx src/scripts/backupDatabase.ts --verify",
+    "db:restore": "tsx src/scripts/restoreDatabase.ts",
     "verify:contacts-pg": "tsx src/scripts/verifyContactsPg.ts",
     "verify:messages-pg": "tsx src/scripts/verifyMessagesPg.ts",
     "verify:scheduler-pg": "tsx src/scripts/verifySchedulerPg.ts",
@@ -30,7 +33,7 @@
     "firebase-admin": "^14.5.1",
     "helmet": "^8.0.0",
     "pg": "^8.13.3",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",
@@ -46,6 +49,6 @@
     "tsx": "^4.19.3",
     "typescript": "5.9.3",
     "typescript-eslint": "^8.26.1",
-    "vitest": "^3.0.9"
+    "vitest": "^5.1.2"
   }
 }

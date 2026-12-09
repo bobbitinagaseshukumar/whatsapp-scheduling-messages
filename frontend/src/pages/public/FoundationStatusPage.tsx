@@ -2,11 +2,15 @@ import { Activity, Database, Lock, Mail, Server, ShieldCheck, Workflow } from 'l
 import { Link } from 'react-router-dom';
 import { Badge, Card, CardHeader, Skeleton } from '../../components/common';
 import { ADMIN_ROUTES, AUTH_ROUTES, USER_ROUTES } from '../../constants/routes';
+import { applyRuntimeFirebaseConfig } from '../../config/env';
 import { useApiHealth } from '../../hooks/useApiHealth';
 import { firebaseClient } from '../../integrations/firebaseClient';
 
 export function FoundationStatusPage() {
   const { data: health, isLoading, isError } = useApiHealth();
+  if (health?.authConfig?.firebaseWebConfig && !firebaseClient.isConfigured()) {
+    applyRuntimeFirebaseConfig(health.authConfig.firebaseWebConfig);
+  }
   const isFrontendFirebaseConfigured = firebaseClient.isConfigured();
 
   return (
@@ -14,17 +18,16 @@ export function FoundationStatusPage() {
       <div className="animate-fade-slide-up space-y-8">
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs sm:p-8">
           <div className="flex flex-wrap items-center gap-3">
-            <Badge tone="success">Prompt 01/10 — Foundation & Architecture</Badge>
-            <Badge tone="neutral">Monorepo Ready</Badge>
+            <Badge tone="success">Platform Architecture &amp; Health</Badge>
+            <Badge tone="neutral">Live Service Status</Badge>
           </div>
           <h1 className="mt-4 text-3xl font-bold tracking-tight text-navy-900 sm:text-4xl">
             WhatsApp Scheduler Platform Foundation
           </h1>
           <p className="mt-3 max-w-3xl text-base text-slate-600">
-            This foundational shell establishes the React + Vite + TypeScript frontend design
-            system, Express + TypeScript backend API architecture, Supabase PostgreSQL schema
-            design, and Meta WhatsApp Business / Brevo / n8n integration contracts. Feature
-            implementations proceed in Prompts 02–10.
+            Real-time health and configuration overview for the React + Vite + TypeScript frontend,
+            Express + TypeScript backend API, Supabase PostgreSQL database, Firebase Authentication,
+            Brevo email delivery, and Official Meta WhatsApp Cloud API integration.
           </p>
 
           <div className="mt-6 flex flex-wrap gap-3">
@@ -32,19 +35,19 @@ export function FoundationStatusPage() {
               to={AUTH_ROUTES.REGISTER}
               className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-700"
             >
-              Planned Registration Route
+              Create Account
             </Link>
             <Link
               to={USER_ROUTES.DASHBOARD}
               className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-navy-900 transition-colors hover:bg-slate-50"
             >
-              Planned User Dashboard Shell
+              User Dashboard
             </Link>
             <Link
               to={ADMIN_ROUTES.DASHBOARD}
               className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-navy-900 transition-colors hover:bg-slate-50"
             >
-              Planned Admin Portal Shell
+              Admin Portal
             </Link>
           </div>
         </section>
@@ -163,8 +166,8 @@ export function FoundationStatusPage() {
                 </div>
                 <p className="mt-1 text-xs text-slate-600">
                   {isFrontendFirebaseConfigured
-                    ? 'Firebase Web SDK client configuration is present in frontend Vite environment variables.'
-                    : 'VITE_FIREBASE_* variables are not configured; browser auth falls back to backend endpoints.'}
+                    ? 'Firebase Web SDK client configuration is active for browser and Google authentication.'
+                    : 'Firebase Web configuration is not present yet; browser auth falls back to backend endpoints.'}
                 </p>
               </li>
               <li className="rounded-lg bg-slate-50 p-3">

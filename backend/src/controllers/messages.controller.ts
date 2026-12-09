@@ -14,6 +14,7 @@ import type {
   ClaimDueJobsBody,
   CreateDraftBody,
   EditMessageBody,
+  ListArchivedUserMessagesQuery,
   ListMessagesQuery,
   ScheduleMessageBody,
 } from '../validators/messages.validator';
@@ -28,6 +29,32 @@ const metaWebhookBodySchema = z.object({
             z.object({
               value: z
                 .object({
+                  metadata: z
+                    .object({
+                      display_phone_number: z.string().optional(),
+                      phone_number_id: z.string().min(1).optional(),
+                    })
+                    .passthrough()
+                    .optional(),
+                  messages: z
+                    .array(
+                      z
+                        .object({
+                          id: z.string().min(1),
+                          from: z.string().min(4),
+                          timestamp: z.union([z.string(), z.number()]).optional(),
+                          type: z.string().min(1).default('text'),
+                          text: z.object({ body: z.string().optional() }).optional(),
+                          button: z
+                            .object({
+                              text: z.string().optional(),
+                              payload: z.string().optional(),
+                            })
+                            .optional(),
+                        })
+                        .passthrough(),
+                    )
+                    .optional(),
                   statuses: z
                     .array(
                       z.object({
@@ -151,9 +178,40 @@ export function createMessagesController(
       }
     },
 
-    deleteDraft: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    archiveDraft: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
-        const result = await messagesService.deleteDraft(
+        const result = await messagesService.archiveDraft(
+          req.actor!.userId,
+          req.params.id,
+          getRequestMeta(req),
+        );
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listArchivedMessages: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const query = req.query as unknown as ListArchivedUserMessagesQuery;
+        const result = await messagesService.listArchivedMessages(req.actor!.userId, query);
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    restoreMessageOrDraft: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const result = await messagesService.restoreMessageOrDraft(
           req.actor!.userId,
           req.params.id,
           getRequestMeta(req),
@@ -257,9 +315,20 @@ export function createMessagesController(
       try {
         const parsed = metaWebhookBodySchema.safeParse(req.body);
         const statuses: MetaWebhookStatusInput[] = [];
+        const inboundMessages: Array<{
+          phoneNumberId: string;
+          fromRaw: string;
+          metaMessageId: string;
+          messageType: string;
+          messageBody: string | null;
+          timestampEpochSec?: string | number;
+        }> = [];
+
         if (parsed.success && parsed.data.entry) {
           for (const entry of parsed.data.entry) {
             for (const change of entry.changes ?? []) {
+              const phoneNumberId = change.value?.metadata?.phone_number_id;
+
               for (const st of change.value?.statuses ?? []) {
                 const firstErr = st.errors?.[0];
                 statuses.push({
@@ -270,11 +339,32 @@ export function createMessagesController(
                   errorMessage: firstErr?.message || firstErr?.title || null,
                 });
               }
+
+              if (phoneNumberId) {
+                for (const msg of change.value?.messages ?? []) {
+                  const messageBody =
+                    msg.text?.body ?? msg.button?.text ?? msg.button?.payload ?? null;
+                  inboundMessages.push({
+                    phoneNumberId,
+                    fromRaw: msg.from,
+                    metaMessageId: msg.id,
+                    messageType: msg.type,
+                    messageBody,
+                    timestampEpochSec: msg.timestamp,
+                  });
+                }
+              }
             }
           }
         }
 
-        const outcome = await messagesService.processMetaWebhookStatuses(statuses);
+        const outcome = messagesService.processMetaWebhookPayload
+          ? await messagesService.processMetaWebhookPayload({ statuses, inboundMessages })
+          : {
+              ...(await messagesService.processMetaWebhookStatuses(statuses)),
+              inboundRecordedCount: 0,
+              optOutCount: 0,
+            };
         res.status(200).json({ success: true, data: outcome });
       } catch (error) {
         next(error);

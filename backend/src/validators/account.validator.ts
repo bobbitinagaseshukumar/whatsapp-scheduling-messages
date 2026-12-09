@@ -50,8 +50,9 @@ export const requestChangePasswordOtpBodySchema = z
   .object({
     currentPassword: z
       .string()
-      .min(1, 'Current password is required')
-      .max(128, 'Password length exceeds maximum limit'),
+      .max(128, 'Password length exceeds maximum limit')
+      .optional()
+      .default(''),
   })
   .strict();
 
@@ -59,8 +60,9 @@ export const changePasswordBodySchema = z
   .object({
     currentPassword: z
       .string()
-      .min(1, 'Current password is required')
-      .max(128, 'Password length exceeds maximum limit'),
+      .max(128, 'Password length exceeds maximum limit')
+      .optional()
+      .default(''),
     otp: otpSchema,
     newPassword: strongPasswordSchema,
     confirmNewPassword: z.string().min(1, 'Please confirm your new password').max(128),
@@ -70,17 +72,21 @@ export const changePasswordBodySchema = z
     message: 'New password and confirmation do not match',
     path: ['confirmNewPassword'],
   })
-  .refine((data) => data.newPassword !== data.currentPassword, {
-    message: 'New password must differ from your current password',
-    path: ['newPassword'],
-  });
+  .refine(
+    (data) => data.currentPassword.length === 0 || data.newPassword !== data.currentPassword,
+    {
+      message: 'New password must differ from your current password',
+      path: ['newPassword'],
+    },
+  );
 
 export const requestChangeEmailOtpBodySchema = z
   .object({
     currentPassword: z
       .string()
-      .min(1, 'Current password is required')
-      .max(128, 'Password length exceeds maximum limit'),
+      .max(128, 'Password length exceeds maximum limit')
+      .optional()
+      .default(''),
     newEmail: normalizedEmailSchema,
   })
   .strict();
@@ -89,12 +95,56 @@ export const changeEmailBodySchema = z
   .object({
     currentPassword: z
       .string()
-      .min(1, 'Current password is required')
-      .max(128, 'Password length exceeds maximum limit'),
+      .max(128, 'Password length exceeds maximum limit')
+      .optional()
+      .default(''),
     newEmail: normalizedEmailSchema,
     otp: otpSchema,
   })
   .strict();
+
+export const requestProfileChangeOtpBodySchema = z
+  .object({
+    fullName: z
+      .string()
+      .trim()
+      .min(2, 'Full name must be at least 2 characters')
+      .max(120, 'Full name cannot exceed 120 characters'),
+    displayName: z
+      .string()
+      .trim()
+      .max(120, 'Display name cannot exceed 120 characters')
+      .optional()
+      .nullable(),
+    countryCode: z
+      .string()
+      .trim()
+      .regex(/^\+\d{1,4}$/, 'Country code must be in +XX format')
+      .optional()
+      .nullable(),
+    phoneNumber: z
+      .string()
+      .trim()
+      .max(24, 'Phone number cannot exceed 24 characters')
+      .optional()
+      .nullable(),
+    timezone: z
+      .string()
+      .trim()
+      .min(2, 'Timezone is required')
+      .max(80, 'Timezone cannot exceed 80 characters')
+      .optional(),
+  })
+  .strict();
+
+export const verifyProfileChangeOtpBodySchema = z
+  .object({
+    otp: otpSchema,
+  })
+  .strict();
+
+export type RequestProfileChangeOtpInput = z.infer<typeof requestProfileChangeOtpBodySchema>;
+export type VerifyProfileChangeOtpInput = z.infer<typeof verifyProfileChangeOtpBodySchema>;
 
 export const sessionIdParamSchema = z.object({
   sessionId: z.string().uuid('Session ID must be a valid UUID'),
@@ -104,9 +154,7 @@ export const updateNotificationPreferencesBodySchema = z
   .object({
     emailSecurityAlerts: z
       .literal(true, {
-        errorMap: () => ({
-          message: 'Security alert notifications are mandatory and cannot be disabled.',
-        }),
+        error: 'Security alert notifications are mandatory and cannot be disabled.',
       })
       .optional(),
     emailAccountActivity: z.boolean().optional(),

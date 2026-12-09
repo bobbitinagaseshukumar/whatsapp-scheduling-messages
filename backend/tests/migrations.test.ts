@@ -12,8 +12,8 @@ import {
   verifyMigrationObjectsInTx,
 } from '../src/scripts/runMigrations';
 
-describe('database migration runner (0001-0011)', () => {
-  it('discovers and validates all eleven sequential migration files including Prompt 07A, 08, 09, 10, and 11 without destructive or n8n DDL', () => {
+describe('database migration runner (0001-0014)', () => {
+  it('discovers and validates all fourteen sequential migration files without destructive or unsafe DDL', () => {
     const files = discoverMigrationFiles();
     expect(files.map((f) => f.version)).toEqual([
       '0001',
@@ -27,6 +27,9 @@ describe('database migration runner (0001-0011)', () => {
       '0009',
       '0010',
       '0011',
+      '0012',
+      '0013',
+      '0014',
     ]);
     expect(() => validateMigrationFilesSafety(files)).not.toThrow();
 
@@ -44,6 +47,20 @@ describe('database migration runner (0001-0011)', () => {
     expect(migration0011.sql).toContain('CREATE TABLE IF NOT EXISTS admin_login_otps');
     expect(migration0011.sql).toContain('CREATE TABLE IF NOT EXISTS platform_settings');
     expect(migration0011.sql).toContain('FORCE ROW LEVEL SECURITY');
+
+    const migration0013 = files.find((f) => f.version === '0013')!;
+    expect(migration0013.sql).toContain('ADD COLUMN IF NOT EXISTS archived_at');
+    expect(migration0013.sql).toContain('trg_users_no_delete');
+    expect(migration0013.sql).toContain('trg_contacts_no_delete');
+    expect(migration0013.sql).toContain('ON DELETE RESTRICT');
+    expect(migration0013.sql).toContain('trg_message_status_history_sync_fields');
+    expect(migration0013.sql).toContain('u.archived_at IS NULL');
+
+    const migration0014 = files.find((f) => f.version === '0014')!;
+    expect(migration0014.sql).toContain('CREATE TABLE IF NOT EXISTS api_rate_limit_buckets');
+    expect(migration0014.sql).toContain('CREATE TABLE IF NOT EXISTS processed_webhook_events');
+    expect(migration0014.sql).toContain('CREATE TABLE IF NOT EXISTS email_outbox_jobs');
+    expect(migration0014.sql).toContain('FORCE ROW LEVEL SECURITY');
   });
 
   it('verifies migration 0009, 0010, and 0011 database objects in transaction', async () => {
@@ -115,6 +132,13 @@ describe('database migration runner (0001-0011)', () => {
       'table:platform_settings',
       'index:idx_admin_login_otps_user_active',
       'trigger:trg_admin_audit_logs_skip_when_blocked',
+    ]);
+
+    const verified0014 = await verifyMigrationObjectsInTx(mockClient, '0014');
+    expect(verified0014).toEqual([
+      'table:api_rate_limit_buckets',
+      'table:processed_webhook_events',
+      'table:email_outbox_jobs',
     ]);
   });
 
@@ -199,6 +223,16 @@ describe('database migration runner (0001-0011)', () => {
       expect(executedSql).toContain(sql2);
       expect(executedSql).toContain('BEGIN');
       expect(executedSql).toContain('COMMIT');
+
+      const dryRunSummary = await executeMigrationsWithPool({
+        clientPool: fakePool,
+        migrationsDir: tmpDir,
+        dryRunStatusOnly: true,
+      });
+      expect(dryRunSummary.steps.map((s) => ({ version: s.version, status: s.status }))).toEqual([
+        { version: '0001', status: 'skipped' },
+        { version: '0002', status: 'pending' },
+      ]);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

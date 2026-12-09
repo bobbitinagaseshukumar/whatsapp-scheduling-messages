@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClientError } from '../api/client';
 import { contactsService } from '../services/contactsService';
 import type {
@@ -21,6 +21,7 @@ export function useContactsList(params: {
   return useQuery({
     queryKey: ['contacts', 'list', params],
     queryFn: () => contactsService.listContacts(params),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -101,29 +102,80 @@ export function useUpdateContact() {
   });
 }
 
-export function useDeleteContact() {
+export function useArchivedContactsList(params: {
+  page: number;
+  pageSize: number;
+  search?: string;
+  enabled?: boolean;
+}) {
+  return useQuery({
+    queryKey: ['contacts', 'archived', params],
+    queryFn: () =>
+      contactsService.listArchivedContacts({
+        page: params.page,
+        pageSize: params.pageSize,
+        search: params.search,
+      }),
+    enabled: params.enabled ?? true,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useArchiveContact() {
   const { csrfToken } = useAuth();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (contactId: string) => contactsService.deleteContact(contactId, csrfToken ?? ''),
+    mutationFn: ({ contactId, reason }: { contactId: string; reason?: string | null }) =>
+      contactsService.archiveContact(contactId, reason, csrfToken ?? ''),
     onSuccess: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['contacts'] }),
         queryClient.invalidateQueries({ queryKey: ['userDashboard'] }),
       ]);
       showToast({
-        title: 'Contact deleted',
-        description: 'The contact was removed from your directory.',
+        title: 'Contact archived',
+        description:
+          'The contact was moved to Archived Contacts and can be restored anytime with consent history preserved.',
         tone: 'success',
       });
     },
     onError: (error) => {
       showToast({
-        title: 'Delete failed',
+        title: 'Archive failed',
         description:
-          error instanceof ApiClientError ? error.message : 'Unable to delete this contact.',
+          error instanceof ApiClientError ? error.message : 'Unable to archive this contact.',
+        tone: 'error',
+      });
+    },
+  });
+}
+
+export function useRestoreContact() {
+  const { csrfToken } = useAuth();
+  const { showToast } = useToast();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (contactId: string) => contactsService.restoreContact(contactId, csrfToken ?? ''),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['contacts'] }),
+        queryClient.invalidateQueries({ queryKey: ['userDashboard'] }),
+      ]);
+      showToast({
+        title: 'Contact restored',
+        description:
+          'The contact is active again with its previous consent state and history intact.',
+        tone: 'success',
+      });
+    },
+    onError: (error) => {
+      showToast({
+        title: 'Restore failed',
+        description:
+          error instanceof ApiClientError ? error.message : 'Unable to restore this contact.',
         tone: 'error',
       });
     },

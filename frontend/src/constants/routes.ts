@@ -8,6 +8,7 @@ export const PUBLIC_ROUTES = {
   CONTACT: '/contact',
   PRIVACY: '/privacy',
   TERMS: '/terms',
+  UNAUTHORIZED: '/unauthorized',
 } as const;
 
 export const AUTH_ROUTES = {
@@ -30,6 +31,8 @@ export const ADMIN_ROUTES = {
   APPROVALS: '/admin/approvals',
   AUDIT_LOGS: '/admin/audit-logs',
   MESSAGES: '/admin/messages',
+  ARCHIVED: '/admin/archived',
+  NOTIFICATIONS: '/admin/notifications',
   ACTIVITY: '/admin/activity',
   SETTINGS: '/admin/settings',
 } as const;
@@ -40,6 +43,7 @@ export const USER_ROUTES = {
   ACCOUNT: '/dashboard/account',
   SECURITY: '/dashboard/security',
   NOTIFICATIONS: '/dashboard/notifications',
+  ARCHIVED: '/dashboard/archived',
   HELP: '/dashboard/help',
   ACTIVITY: '/dashboard/activity',
   MESSAGES: '/dashboard/messages',
@@ -48,6 +52,7 @@ export const USER_ROUTES = {
   MESSAGES_DRAFTS: '/dashboard/messages/drafts',
   MESSAGES_SENT: '/dashboard/messages/sent',
   MESSAGES_FAILED: '/dashboard/messages/failed',
+  MESSAGES_HISTORY: '/dashboard/messages/history',
   SCHEDULE: '/dashboard/schedule',
   SCHEDULED: '/dashboard/scheduled',
   CALENDAR: '/dashboard/calendar',

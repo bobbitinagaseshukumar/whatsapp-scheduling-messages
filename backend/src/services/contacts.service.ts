@@ -15,9 +15,11 @@ import { BadRequestError, ConflictError, NotFoundError } from '../utils/appError
 import { buildCsvDocument, hasDangerousCsvFormula, parseCsvContentStrict } from '../utils/csv';
 import { normalizePhoneToE164 } from '../utils/phone';
 import type {
+  ArchiveContactBody,
   AssignContactTagsBody,
   CreateContactBody,
   ImportContactsBody,
+  ListArchivedContactsQuery,
   ListConsentEventsQuery,
   ListContactsQuery,
   OptInConsentBody,
@@ -44,6 +46,10 @@ export interface SafeContactDto {
   optOutAt: string | null;
   optOutReason: string | null;
   isActive: boolean;
+  archivedAt?: string | null;
+  archivedBy?: string | null;
+  archivedByName?: string | null;
+  archiveReason?: string | null;
   tags: Array<{ id: string; name: string }>;
   createdAt: string;
   updatedAt: string;
@@ -117,6 +123,10 @@ function serializeContact(record: ContactRecord): SafeContactDto {
     optOutAt: record.optOutAt ? record.optOutAt.toISOString() : null,
     optOutReason: record.optOutReason,
     isActive: record.isActive,
+    archivedAt: record.archivedAt ? record.archivedAt.toISOString() : null,
+    archivedBy: record.archivedBy ?? null,
+    archivedByName: record.archivedByName ?? null,
+    archiveReason: record.archiveReason ?? null,
     tags: record.tags,
     createdAt: record.createdAt.toISOString(),
     updatedAt: record.updatedAt.toISOString(),
@@ -197,6 +207,40 @@ export class ContactsService {
     };
   }
 
+  async listArchivedContacts(
+    userId: string,
+    query: ListArchivedContactsQuery,
+  ): Promise<{
+    items: SafeContactDto[];
+    totalCount: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+  }> {
+    if (!this.repo.listArchivedContacts) {
+      return {
+        items: [],
+        totalCount: 0,
+        page: query.page,
+        pageSize: query.pageSize,
+        totalPages: 1,
+      };
+    }
+    const result = await this.repo.listArchivedContacts({
+      userId,
+      search: query.search,
+      page: query.page,
+      pageSize: query.pageSize,
+    });
+    return {
+      items: result.items.map(serializeContact),
+      totalCount: result.totalCount,
+      page: result.page,
+      pageSize: result.pageSize,
+      totalPages: result.totalPages,
+    };
+  }
+
   async getContactDetails(
     userId: string,
     contactId: string,
@@ -232,11 +276,23 @@ export class ContactsService {
       }
     }
 
-    const existing = await this.repo.findExistingPhonesByUser(userId, [normalizedPhone.e164]);
-    if (existing.has(normalizedPhone.e164)) {
-      throw new ConflictError(
-        `A contact with normalized phone number ${normalizedPhone.e164} already exists in your directory.`,
-      );
+    if (this.repo.findPhoneConflictsByUser) {
+      const conflicts = await this.repo.findPhoneConflictsByUser(userId, [normalizedPhone.e164]);
+      const match = conflicts.get(normalizedPhone.e164);
+      if (match) {
+        throw new ConflictError(
+          match.archived
+            ? `An archived contact with normalized phone number ${normalizedPhone.e164} already exists. Restore it from Archived Contacts to preserve consent history.`
+            : `A contact with normalized phone number ${normalizedPhone.e164} already exists in your directory.`,
+        );
+      }
+    } else {
+      const existing = await this.repo.findExistingPhonesByUser(userId, [normalizedPhone.e164]);
+      if (existing.has(normalizedPhone.e164)) {
+        throw new ConflictError(
+          `A contact with normalized phone number ${normalizedPhone.e164} already exists in your directory.`,
+        );
+      }
     }
 
     try {
@@ -268,7 +324,7 @@ export class ContactsService {
     } catch (error) {
       if (isUniqueConstraintError(error, 'uq_contacts_user_phone_e164')) {
         throw new ConflictError(
-          `A contact with normalized phone number ${normalizedPhone.e164} already exists in your directory.`,
+          `A contact or archived record with normalized phone number ${normalizedPhone.e164} already exists. Restore the archived contact instead of recreating it.`,
         );
       }
       throw error;
@@ -301,11 +357,23 @@ export class ContactsService {
     }
 
     if (normalizedPhone.e164 !== existingContact.phoneE164) {
-      const duplicates = await this.repo.findExistingPhonesByUser(userId, [normalizedPhone.e164]);
-      if (duplicates.has(normalizedPhone.e164)) {
-        throw new ConflictError(
-          `Another contact already uses normalized phone number ${normalizedPhone.e164}.`,
-        );
+      if (this.repo.findPhoneConflictsByUser) {
+        const conflicts = await this.repo.findPhoneConflictsByUser(userId, [normalizedPhone.e164]);
+        const match = conflicts.get(normalizedPhone.e164);
+        if (match && match.id !== contactId) {
+          throw new ConflictError(
+            match.archived
+              ? `An archived contact already uses normalized phone number ${normalizedPhone.e164}. Restore or manage the archived record instead.`
+              : `Another contact already uses normalized phone number ${normalizedPhone.e164}.`,
+          );
+        }
+      } else {
+        const duplicates = await this.repo.findExistingPhonesByUser(userId, [normalizedPhone.e164]);
+        if (duplicates.has(normalizedPhone.e164)) {
+          throw new ConflictError(
+            `Another contact already uses normalized phone number ${normalizedPhone.e164}.`,
+          );
+        }
       }
     }
 
@@ -350,35 +418,66 @@ export class ContactsService {
     }
   }
 
-  async deleteContact(
+  async archiveContact(
     userId: string,
     contactId: string,
+    input: ArchiveContactBody,
     meta: RequestMetadata,
-  ): Promise<{ deleted: true; contactId: string }> {
+  ): Promise<{ archived: true; contactId: string; contact: SafeContactDto }> {
     const existing = await this.repo.getContactById(userId, contactId);
     if (!existing) {
-      throw new NotFoundError('Contact not found.');
+      throw new NotFoundError('Contact not found or already archived.');
     }
 
-    const deleted = await this.repo.deleteContact(userId, contactId, {
+    const reason = input.reason ?? null;
+    const archived = await this.repo.archiveContact(userId, contactId, reason, {
       actorUserId: userId,
       targetUserId: userId,
-      action: 'CONTACT_DELETED',
+      action: 'CONTACT_ARCHIVED',
       entityType: 'CONTACT',
       entityId: contactId,
       metadata: {
         phoneE164: existing.phoneE164,
+        reason,
       },
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,
       requestId: meta.requestId,
     });
 
-    if (!deleted) {
-      throw new NotFoundError('Contact not found.');
+    if (!archived) {
+      throw new NotFoundError('Contact not found or already archived.');
     }
 
-    return { deleted: true, contactId };
+    return { archived: true, contactId, contact: serializeContact(archived) };
+  }
+
+  async restoreContact(
+    userId: string,
+    contactId: string,
+    meta: RequestMetadata,
+  ): Promise<{ restored: true; contactId: string; contact: SafeContactDto }> {
+    if (!this.repo.restoreContact) {
+      throw new NotFoundError('Archived contact not found.');
+    }
+
+    const restored = await this.repo.restoreContact(userId, contactId, {
+      actorUserId: userId,
+      targetUserId: userId,
+      action: 'CONTACT_RESTORED',
+      entityType: 'CONTACT',
+      entityId: contactId,
+      metadata: {},
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+
+    if (!restored) {
+      throw new NotFoundError('Archived contact not found.');
+    }
+
+    return { restored: true, contactId, contact: serializeContact(restored) };
   }
 
   async recordOptInConsent(
@@ -763,12 +862,35 @@ export class ContactsService {
       });
     });
 
+    let rowsToCreate = candidateRows;
+    if (candidateRows.length > 0 && this.repo.findPhoneConflictsByUser) {
+      const conflicts = await this.repo.findPhoneConflictsByUser(
+        userId,
+        candidateRows.map((r) => r.phoneE164),
+      );
+      const filteredRows: PersistImportBatchRow[] = [];
+      for (const row of candidateRows) {
+        const conflict = conflicts.get(row.phoneE164);
+        if (conflict?.archived) {
+          errorRows.push({
+            rowNumber: 0,
+            rawName: row.fullName,
+            rawPhone: row.phoneE164,
+            reason: `Archived contact exists for ${row.phoneE164} — restore it from Archived Contacts to preserve consent history.`,
+          });
+        } else {
+          filteredRows.push(row);
+        }
+      }
+      rowsToCreate = filteredRows;
+    }
+
     const job = await this.repo.persistImportBatch({
       userId,
       fileName: input.fileName,
       fileSizeBytes: input.fileSizeBytes,
       totalRows: parsedDoc.rows.length,
-      rowsToCreate: candidateRows,
+      rowsToCreate,
       skippedDuplicateCount: skippedInCsvDuplicates,
       errorRows,
       auditLog: {

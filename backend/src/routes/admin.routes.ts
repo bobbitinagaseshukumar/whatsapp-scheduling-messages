@@ -8,21 +8,24 @@ import { defaultAdminService, type AdminService } from '../services/admin.servic
 import { defaultAuthService, type AuthService } from '../services/auth.service';
 import { USER_ROLES } from '../types/roles';
 import {
+  adminContactIdParamSchema,
   adminMessageIdParamSchema,
   adminMessagesQuerySchema,
   adminUserIdParamSchema,
   approvalIdParamSchema,
   approveRegistrationBodySchema,
+  archiveRecordBodySchema,
   auditLoggingToggleBodySchema,
-  auditLogIdParamSchema,
-  deleteAdminMessagesQuerySchema,
-  deleteApprovalsQuerySchema,
-  deleteAuditLogsQuerySchema,
+  bulkArchiveApprovalsBodySchema,
+  bulkArchiveMessagesBodySchema,
+  listAdminNotificationsQuerySchema,
   listApprovalsQuerySchema,
+  listArchivedRecordsQuerySchema,
   listAuditLogsQuerySchema,
   listUsersQuerySchema,
   reactivateUserBodySchema,
   rejectRegistrationBodySchema,
+  restoreRecordBodySchema,
   suspendUserBodySchema,
 } from '../validators/admin.validator';
 import {
@@ -41,30 +44,30 @@ export function createAdminRouter(deps?: {
   const authService = deps?.authService ?? defaultAuthService;
   const controller = createAdminController(adminService);
   const csrfMiddleware = createCsrfMiddleware(authService);
-  const sensitiveActionLimiter = createApiRateLimiter(30);
+  const sensitiveActionLimiter = createApiRateLimiter(30, 'admin');
 
   // Admin portal authentication (enforces ADMIN/SUPER_ADMIN role + mandatory email OTP before issuing session)
   router.post(
     '/auth/login',
-    createApiRateLimiter(20),
+    createApiRateLimiter(20, 'admin'),
     validateRequest({ body: loginBodySchema }),
     controller.adminLogin,
   );
   router.post(
     '/auth/google',
-    createApiRateLimiter(20),
+    createApiRateLimiter(20, 'admin'),
     validateRequest({ body: firebaseSessionBodySchema }),
     controller.adminGoogleLogin,
   );
   router.post(
     '/auth/verify-login-otp',
-    createApiRateLimiter(30),
+    createApiRateLimiter(30, 'otp'),
     validateRequest({ body: adminLoginVerifyOtpBodySchema }),
     controller.verifyAdminLoginOtp,
   );
   router.post(
     '/auth/resend-login-otp',
-    createApiRateLimiter(15),
+    createApiRateLimiter(15, 'otp'),
     validateRequest({ body: adminLoginResendOtpBodySchema }),
     controller.resendAdminLoginOtp,
   );
@@ -79,6 +82,19 @@ export function createAdminRouter(deps?: {
   router.get('/dashboard/stats', controller.getDashboardStats);
   router.get('/dashboard/recent-activity', controller.getRecentActivity);
 
+  // Approvals & reversible archiving (static subpaths MUST precede :approvalId)
+  router.get(
+    '/approvals/archived',
+    validateRequest({ query: listArchivedRecordsQuerySchema }),
+    controller.listArchivedApprovals,
+  );
+  router.post(
+    '/approvals/archive-bulk',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ body: bulkArchiveApprovalsBodySchema }),
+    controller.bulkArchiveApprovals,
+  );
   router.get(
     '/approvals',
     validateRequest({ query: listApprovalsQuerySchema }),
@@ -103,21 +119,27 @@ export function createAdminRouter(deps?: {
     validateRequest({ params: approvalIdParamSchema, body: rejectRegistrationBodySchema }),
     controller.rejectRegistration,
   );
-  router.delete(
-    '/approvals/:approvalId',
+  router.post(
+    '/approvals/:approvalId/archive',
     sensitiveActionLimiter,
     csrfMiddleware,
-    validateRequest({ params: approvalIdParamSchema }),
-    controller.deleteApproval,
+    validateRequest({ params: approvalIdParamSchema, body: archiveRecordBodySchema }),
+    controller.archiveApproval,
   );
-  router.delete(
-    '/approvals',
+  router.post(
+    '/approvals/:approvalId/restore',
     sensitiveActionLimiter,
     csrfMiddleware,
-    validateRequest({ query: deleteApprovalsQuerySchema }),
-    controller.purgeApprovals,
+    validateRequest({ params: approvalIdParamSchema, body: restoreRecordBodySchema }),
+    controller.restoreApproval,
   );
 
+  // Users & reversible archiving (static subpaths MUST precede :userId)
+  router.get(
+    '/users/archived',
+    validateRequest({ query: listArchivedRecordsQuerySchema }),
+    controller.listArchivedUsers,
+  );
   router.get('/users', validateRequest({ query: listUsersQuerySchema }), controller.listUsers);
   router.get(
     '/users/:userId',
@@ -138,14 +160,22 @@ export function createAdminRouter(deps?: {
     validateRequest({ params: adminUserIdParamSchema, body: reactivateUserBodySchema }),
     controller.reactivateUser,
   );
-  router.delete(
-    '/users/:userId',
+  router.post(
+    '/users/:userId/archive',
     sensitiveActionLimiter,
     csrfMiddleware,
-    validateRequest({ params: adminUserIdParamSchema }),
-    controller.deleteUser,
+    validateRequest({ params: adminUserIdParamSchema, body: archiveRecordBodySchema }),
+    controller.archiveUser,
+  );
+  router.post(
+    '/users/:userId/restore',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ params: adminUserIdParamSchema, body: restoreRecordBodySchema }),
+    controller.restoreUser,
   );
 
+  // Audit logs (strictly append-only: no DELETE or archive endpoints)
   router.get('/audit-logs/settings', controller.getAuditLoggingSetting);
   router.patch(
     '/audit-logs/settings',
@@ -159,39 +189,64 @@ export function createAdminRouter(deps?: {
     validateRequest({ query: listAuditLogsQuerySchema }),
     controller.listAuditLogs,
   );
-  router.delete(
-    '/audit-logs/:logId',
-    sensitiveActionLimiter,
-    csrfMiddleware,
-    validateRequest({ params: auditLogIdParamSchema }),
-    controller.deleteAuditLog,
-  );
-  router.delete(
-    '/audit-logs',
-    sensitiveActionLimiter,
-    csrfMiddleware,
-    validateRequest({ query: deleteAuditLogsQuerySchema }),
-    controller.purgeAuditLogs,
+  router.get(
+    '/notifications',
+    validateRequest({ query: listAdminNotificationsQuerySchema }),
+    controller.listNotifications,
   );
 
+  // Messages & reversible archiving (static subpaths MUST precede :messageId)
+  router.get(
+    '/messages/archived',
+    validateRequest({ query: listArchivedRecordsQuerySchema }),
+    controller.listArchivedScheduledMessages,
+  );
+  router.post(
+    '/messages/archive-bulk',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ body: bulkArchiveMessagesBodySchema }),
+    controller.bulkArchiveScheduledMessages,
+  );
   router.get(
     '/messages',
     validateRequest({ query: adminMessagesQuerySchema }),
     controller.listAllScheduledMessages,
   );
-  router.delete(
-    '/messages/:messageId',
+  router.post(
+    '/messages/:messageId/archive',
     sensitiveActionLimiter,
     csrfMiddleware,
-    validateRequest({ params: adminMessageIdParamSchema }),
-    controller.deleteScheduledMessage,
+    validateRequest({ params: adminMessageIdParamSchema, body: archiveRecordBodySchema }),
+    controller.archiveScheduledMessage,
   );
-  router.delete(
-    '/messages',
+  router.post(
+    '/messages/:messageId/restore',
     sensitiveActionLimiter,
     csrfMiddleware,
-    validateRequest({ query: deleteAdminMessagesQuerySchema }),
-    controller.purgeScheduledMessages,
+    validateRequest({ params: adminMessageIdParamSchema, body: restoreRecordBodySchema }),
+    controller.restoreScheduledMessage,
+  );
+
+  // Contacts reversible archiving & restore
+  router.get(
+    '/contacts/archived',
+    validateRequest({ query: listArchivedRecordsQuerySchema }),
+    controller.listArchivedContacts,
+  );
+  router.post(
+    '/contacts/:contactId/archive',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ params: adminContactIdParamSchema, body: archiveRecordBodySchema }),
+    controller.archiveContact,
+  );
+  router.post(
+    '/contacts/:contactId/restore',
+    sensitiveActionLimiter,
+    csrfMiddleware,
+    validateRequest({ params: adminContactIdParamSchema }),
+    controller.restoreContact,
   );
 
   return router;

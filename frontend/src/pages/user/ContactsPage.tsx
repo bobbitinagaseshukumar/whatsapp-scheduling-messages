@@ -1,12 +1,13 @@
 import {
+  Archive,
   CheckCircle2,
   Edit2,
   Eye,
   Plus,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Tag,
-  Trash2,
   Upload,
   Users,
 } from 'lucide-react';
@@ -17,21 +18,29 @@ import {
   Card,
   CardHeader,
   EmptyState,
+  Input,
   Skeleton,
   Table,
 } from '../../components/common';
 import {
   AddContactDialog,
+  ArchiveContactDialog,
   ConsentStatusBadge,
   ContactDetailsDialog,
   ContactPagination,
   ContactSearch,
   ContactTagManager,
-  DeleteContactDialog,
   EditContactDialog,
   ImportContactsDialog,
 } from '../../components/contacts';
-import { useContactsList, useContactTags } from '../../hooks/useContacts';
+import {
+  useArchivedContactsList,
+  useContactsList,
+  useContactTags,
+  useRestoreContact,
+} from '../../hooks/useContacts';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
+import { cn } from '../../utils/cn';
 import type {
   ContactConsentStatus,
   ContactItem,
@@ -39,9 +48,11 @@ import type {
 } from '../../types/contacts';
 
 export function ContactsPage() {
+  const [directoryView, setDirectoryView] = useState<'active' | 'archived'>('active');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [tagId, setTagId] = useState('');
   const [consentStatus, setConsentStatus] = useState<'ALL' | ContactConsentStatus>('ALL');
   const [validationStatus, setValidationStatus] = useState<'ALL' | ContactValidationStatus>('ALL');
@@ -50,18 +61,25 @@ export function ContactsPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [tagsOpen, setTagsOpen] = useState(false);
   const [editingContact, setEditingContact] = useState<ContactItem | null>(null);
-  const [deletingContact, setDeletingContact] = useState<ContactItem | null>(null);
+  const [archivingContact, setArchivingContact] = useState<ContactItem | null>(null);
   const [detailContactId, setDetailContactId] = useState<string | null>(null);
 
   const { data: tagsData } = useContactTags();
   const { data, isLoading, isError, refetch } = useContactsList({
     page,
     pageSize,
-    search,
+    search: debouncedSearch,
     tagId: tagId || undefined,
     consentStatus,
     validationStatus,
   });
+  const archivedQuery = useArchivedContactsList({
+    page,
+    pageSize,
+    search: debouncedSearch || undefined,
+    enabled: directoryView === 'archived',
+  });
+  const restoreContact = useRestoreContact();
 
   const tags = tagsData?.tags ?? [];
   const stats = data?.stats;
@@ -155,33 +173,229 @@ export function ContactsPage() {
           }
         />
 
-        <div className="mb-5">
-          <ContactSearch
-            search={search}
-            onSearchChange={(val) => {
-              setSearch(val);
-              setPage(1);
-            }}
-            tagId={tagId}
-            onTagChange={(val) => {
-              setTagId(val);
-              setPage(1);
-            }}
-            tags={tags}
-            consentStatus={consentStatus}
-            onConsentStatusChange={(val) => {
-              setConsentStatus(val);
-              setPage(1);
-            }}
-            validationStatus={validationStatus}
-            onValidationStatusChange={(val) => {
-              setValidationStatus(val);
-              setPage(1);
-            }}
-          />
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div className="flex gap-2" role="tablist" aria-label="Contact directory view">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={directoryView === 'active'}
+              onClick={() => {
+                setDirectoryView('active');
+                setPage(1);
+              }}
+              className={cn(
+                'rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer',
+                directoryView === 'active'
+                  ? 'bg-navy-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200',
+              )}
+            >
+              Active Contacts
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={directoryView === 'archived'}
+              onClick={() => {
+                setDirectoryView('archived');
+                setPage(1);
+              }}
+              className={cn(
+                'rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer',
+                directoryView === 'archived'
+                  ? 'bg-navy-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200',
+              )}
+            >
+              Archived Contacts
+            </button>
+          </div>
+          {directoryView === 'archived' && (
+            <p className="text-xs text-slate-500">
+              Archived contacts keep consent and message snapshots intact and can be restored
+              anytime.
+            </p>
+          )}
         </div>
 
-        {isLoading ? (
+        <div className="mb-5">
+          {directoryView === 'active' ? (
+            <ContactSearch
+              search={search}
+              onSearchChange={(val) => {
+                setSearch(val);
+                setPage(1);
+              }}
+              tagId={tagId}
+              onTagChange={(val) => {
+                setTagId(val);
+                setPage(1);
+              }}
+              tags={tags}
+              consentStatus={consentStatus}
+              onConsentStatusChange={(val) => {
+                setConsentStatus(val);
+                setPage(1);
+              }}
+              validationStatus={validationStatus}
+              onValidationStatusChange={(val) => {
+                setValidationStatus(val);
+                setPage(1);
+              }}
+            />
+          ) : (
+            <Input
+              aria-label="Search archived contacts"
+              placeholder="Search archived contacts by name, phone, email, or company..."
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+            />
+          )}
+        </div>
+
+        {directoryView === 'archived' ? (
+          archivedQuery.isLoading ? (
+            <div className="space-y-3" aria-busy="true">
+              <Skeleton className="h-14 w-full rounded-xl" />
+              <Skeleton className="h-14 w-full rounded-xl" />
+            </div>
+          ) : archivedQuery.isError || !archivedQuery.data ? (
+            <EmptyState
+              title="Could not load archived contacts"
+              description="We could not load your archived contacts right now."
+              action={<Button onClick={() => void archivedQuery.refetch()}>Retry</Button>}
+            />
+          ) : archivedQuery.data.items.length === 0 ? (
+            <EmptyState
+              icon={<Archive className="h-6 w-6" />}
+              title={search ? 'No matching archived contacts' : 'No archived contacts'}
+              description={
+                search
+                  ? 'Try clearing your search filter to view archived contacts.'
+                  : 'Archived contacts remain safely stored here with their consent and message history preserved.'
+              }
+            />
+          ) : (
+            <>
+              <div className="hidden md:block">
+                <Table
+                  columns={[
+                    {
+                      key: 'name',
+                      header: 'Archived Contact',
+                      render: (row) => (
+                        <div>
+                          <p className="font-semibold text-navy-900">{row.fullName}</p>
+                          {(row.company || row.email) && (
+                            <p className="text-xs text-slate-500">
+                              {[row.company, row.email].filter(Boolean).join(' · ')}
+                            </p>
+                          )}
+                        </div>
+                      ),
+                    },
+                    {
+                      key: 'phone',
+                      header: 'Phone (E.164)',
+                      render: (row) => (
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-medium text-navy-900">
+                            {row.phoneE164}
+                          </span>
+                          <Badge tone={row.validationStatus === 'VALID' ? 'success' : 'danger'}>
+                            {row.validationStatus}
+                          </Badge>
+                        </div>
+                      ),
+                    },
+                    {
+                      key: 'consent',
+                      header: 'Preserved Consent',
+                      render: (row) => <ConsentStatusBadge status={row.consentStatus} />,
+                    },
+                    {
+                      key: 'archivedAt',
+                      header: 'Archived',
+                      render: (row) => (
+                        <div className="text-xs text-slate-600">
+                          <p>
+                            {row.archivedAt ? new Date(row.archivedAt).toLocaleDateString() : '—'}
+                          </p>
+                          {row.archiveReason && (
+                            <p
+                              className="max-w-[200px] truncate text-slate-400"
+                              title={row.archiveReason}
+                            >
+                              {row.archiveReason}
+                            </p>
+                          )}
+                        </div>
+                      ),
+                    },
+                    {
+                      key: 'actions',
+                      header: 'Actions',
+                      className: 'text-right',
+                      render: (row) => (
+                        <div className="flex justify-end gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
+                            isLoading={
+                              restoreContact.isPending && restoreContact.variables === row.id
+                            }
+                            onClick={() => void restoreContact.mutateAsync(row.id)}
+                          >
+                            Restore
+                          </Button>
+                        </div>
+                      ),
+                    },
+                  ]}
+                  data={archivedQuery.data.items}
+                  rowKey={(row) => row.id}
+                />
+              </div>
+
+              <div className="space-y-3 md:hidden">
+                {archivedQuery.data.items.map((row) => (
+                  <div
+                    key={row.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-navy-900">{row.fullName}</p>
+                        <p className="font-mono text-xs text-slate-600">{row.phoneE164}</p>
+                      </div>
+                      <ConsentStatusBadge status={row.consentStatus} />
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Archived{' '}
+                      {row.archivedAt ? new Date(row.archivedAt).toLocaleDateString() : '—'}
+                      {row.archiveReason ? ` · ${row.archiveReason}` : ''}
+                    </p>
+                    <div className="flex justify-end border-t border-slate-200 pt-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
+                        isLoading={restoreContact.isPending && restoreContact.variables === row.id}
+                        onClick={() => void restoreContact.mutateAsync(row.id)}
+                      >
+                        Restore
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )
+        ) : isLoading ? (
           <div className="space-y-3" aria-busy="true">
             <Skeleton className="h-14 w-full rounded-xl" />
             <Skeleton className="h-14 w-full rounded-xl" />
@@ -306,10 +520,10 @@ export function ContactsPage() {
                         <Button
                           size="sm"
                           variant="ghost"
-                          aria-label={`Delete ${row.fullName}`}
-                          onClick={() => setDeletingContact(row)}
+                          aria-label={`Archive ${row.fullName}`}
+                          onClick={() => setArchivingContact(row)}
                         >
-                          <Trash2 className="h-4 w-4 text-rose-600" />
+                          <Archive className="h-4 w-4 text-rose-600" />
                         </Button>
                       </div>
                     ),
@@ -350,8 +564,8 @@ export function ContactsPage() {
                     <Button size="sm" variant="outline" onClick={() => setEditingContact(row)}>
                       Edit
                     </Button>
-                    <Button size="sm" variant="danger" onClick={() => setDeletingContact(row)}>
-                      Delete
+                    <Button size="sm" variant="danger" onClick={() => setArchivingContact(row)}>
+                      Archive
                     </Button>
                   </div>
                 </div>
@@ -361,12 +575,26 @@ export function ContactsPage() {
         )}
       </Card>
 
-      {data && data.totalCount > 0 && (
+      {directoryView === 'active' && data && data.totalCount > 0 && (
         <ContactPagination
           page={data.page}
           pageSize={data.pageSize}
           totalCount={data.totalCount}
           totalPages={data.totalPages}
+          onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+        />
+      )}
+
+      {directoryView === 'archived' && archivedQuery.data && archivedQuery.data.totalCount > 0 && (
+        <ContactPagination
+          page={archivedQuery.data.page}
+          pageSize={archivedQuery.data.pageSize}
+          totalCount={archivedQuery.data.totalCount}
+          totalPages={archivedQuery.data.totalPages}
           onPageChange={setPage}
           onPageSizeChange={(nextSize) => {
             setPageSize(nextSize);
@@ -381,7 +609,7 @@ export function ContactsPage() {
         onClose={() => setEditingContact(null)}
         availableTags={tags}
       />
-      <DeleteContactDialog contact={deletingContact} onClose={() => setDeletingContact(null)} />
+      <ArchiveContactDialog contact={archivingContact} onClose={() => setArchivingContact(null)} />
       <ImportContactsDialog isOpen={importOpen} onClose={() => setImportOpen(false)} />
       <ContactTagManager isOpen={tagsOpen} onClose={() => setTagsOpen(false)} tags={tags} />
       <ContactDetailsDialog

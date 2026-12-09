@@ -60,6 +60,7 @@ export interface EligibilityCandidateContact {
   validationError: string | null;
   consentStatus: ContactConsentStatus;
   isActive: boolean;
+  archivedAt?: Date | null;
   lastInboundMessageAt: Date | null;
   tags: Array<{ id: string; name: string }>;
 }
@@ -118,6 +119,7 @@ export interface ScheduledMessageRecord {
   readAt: Date | null;
   failedAt: Date | null;
   cancelledAt: Date | null;
+  archivedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -131,6 +133,7 @@ export interface MessageSummaryCounts {
 
 export interface WorkerExecutionContext {
   message: ScheduledMessageRecord;
+  messageArchivedAt?: Date | null;
   userAccountStatus: AccountStatus;
   userDeletedAt: Date | null;
   connectionStatus: WhatsAppConnectionStatus;
@@ -143,6 +146,7 @@ export interface WorkerExecutionContext {
   keyVersion: string | null;
   contactExists: boolean;
   contactIsActive: boolean | null;
+  contactArchivedAt?: Date | null;
   contactValidationStatus: ContactValidationStatus | null;
   contactConsentStatus: ContactConsentStatus | null;
   contactPhoneE164: string | null;
@@ -190,7 +194,7 @@ export interface MessagesRepository {
     auditLog: AuditLogInput;
   }): Promise<DraftCampaignRecord>;
   getDraftCampaignById(userId: string, draftId: string): Promise<DraftCampaignRecord | null>;
-  deleteDraftCampaign(userId: string, draftId: string, auditLog: AuditLogInput): Promise<boolean>;
+  archiveDraftCampaign(userId: string, draftId: string, auditLog: AuditLogInput): Promise<boolean>;
   createScheduledCampaignAndMessages(params: {
     userId: string;
     draftId?: string;
@@ -236,7 +240,69 @@ export interface MessagesRepository {
   getScheduledMessageById(
     userId: string,
     messageId: string,
+    includeArchived?: boolean,
   ): Promise<ScheduledMessageRecord | null>;
+  getDraftCampaignById(
+    userId: string,
+    draftId: string,
+    includeArchived?: boolean,
+  ): Promise<DraftCampaignRecord | null>;
+  listMessageStatusHistory?(
+    userId: string,
+    messageId: string,
+  ): Promise<
+    Array<{
+      id: string;
+      previousStatus: string | null;
+      newStatus: string;
+      changeSource: string;
+      metaMessageId: string | null;
+      failureCode: string | null;
+      failureReason: string | null;
+      previousBody: string | null;
+      newBody: string | null;
+      previousScheduledForUtc: Date | null;
+      newScheduledForUtc: Date | null;
+      createdAt: Date;
+    }>
+  >;
+  listMessageDeliveryAttempts?(
+    userId: string,
+    messageId: string,
+  ): Promise<
+    Array<{
+      id: string;
+      attemptNumber: number;
+      workerId: string;
+      outcome: string;
+      httpStatus: number | null;
+      metaMessageId: string | null;
+      errorCode: string | null;
+      errorMessage: string | null;
+      attemptedAt: Date;
+    }>
+  >;
+  archiveScheduledMessage?(
+    userId: string,
+    messageId: string,
+    auditLog: AuditLogInput,
+  ): Promise<boolean>;
+  restoreUserMessageOrDraft?(
+    userId: string,
+    id: string,
+    auditLog: AuditLogInput,
+  ): Promise<'RESTORED_MESSAGE' | 'RESTORED_DRAFT' | 'NOT_FOUND' | 'CONFLICT'>;
+  listArchivedMessagesAndDrafts?(params: {
+    userId: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<{
+    messages: ScheduledMessageRecord[];
+    drafts: DraftCampaignRecord[];
+    totalMessagesCount: number;
+    totalDraftsCount: number;
+  }>;
   updateScheduledMessage(params: {
     userId: string;
     messageId: string;
@@ -299,6 +365,24 @@ export interface MessagesRepository {
     failureCode?: string | null;
     failureReason?: string | null;
   }): Promise<ScheduledMessageRecord | null>;
+  recordInboundWhatsAppMessages?(
+    events: Array<{
+      phoneNumberId: string;
+      fromPhoneE164: string;
+      metaMessageId: string;
+      messageType: string;
+      messageBody: string | null;
+      receivedAt: Date;
+      rawPayloadSanitized: Record<string, unknown>;
+    }>,
+  ): Promise<{ recordedCount: number; optOutCount: number }>;
+  getMessageNotificationContext?(scheduledMessageId: string): Promise<{
+    userId: string;
+    userEmail: string;
+    userFullName: string;
+    emailDeliveryNotifications: boolean;
+    emailScheduleReminders: boolean;
+  } | null>;
 }
 
 interface TemplateRow {
@@ -335,6 +419,7 @@ interface CampaignRow {
   status: CampaignStatus;
   total_recipients: number;
   cancelled_at: Date | null;
+  archived_at?: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -370,6 +455,7 @@ interface ScheduledMessageRow {
   read_at: Date | null;
   failed_at: Date | null;
   cancelled_at: Date | null;
+  archived_at?: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -452,6 +538,7 @@ function mapScheduledMessageRow(row: ScheduledMessageRow): ScheduledMessageRecor
     readAt: row.read_at,
     failedAt: row.failed_at,
     cancelledAt: row.cancelled_at,
+    archivedAt: row.archived_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -474,6 +561,67 @@ async function insertAuditRow(client: PoolClient, input: AuditLogInput): Promise
       input.ipAddress ?? null,
       input.userAgent ?? null,
       input.requestId ?? null,
+    ],
+  );
+}
+
+async function insertMessageStatusHistory(
+  client: PoolClient,
+  params: {
+    userId: string;
+    scheduledMessageId: string;
+    previousStatus: string | null;
+    newStatus: string;
+    changeSource:
+      | 'SCHEDULED'
+      | 'USER_EDIT'
+      | 'USER_CANCEL'
+      | 'USER_RETRY'
+      | 'USER_ARCHIVE'
+      | 'USER_RESTORE'
+      | 'WORKER_CLAIM'
+      | 'WORKER_SEND'
+      | 'META_WEBHOOK'
+      | 'SYSTEM_BLOCK'
+      | 'ADMIN_ARCHIVE'
+      | 'ADMIN_RESTORE';
+    actorUserId?: string | null;
+    metaMessageId?: string | null;
+    eventTimestamp?: Date | null;
+    failureCode?: string | null;
+    failureReason?: string | null;
+    previousBody?: string | null;
+    newBody?: string | null;
+    previousScheduledForUtc?: Date | null;
+    newScheduledForUtc?: Date | null;
+    rawMetadata?: Record<string, unknown>;
+  },
+): Promise<void> {
+  const sanitized = JSON.stringify(params.rawMetadata ?? {});
+  const ts = params.eventTimestamp ?? new Date();
+  await client.query(
+    `INSERT INTO message_status_history (
+       user_id, scheduled_message_id, previous_status, new_status, change_source, event_source,
+       actor_user_id, meta_message_id, provider_message_id, event_timestamp,
+       failure_code, failure_reason, previous_body, new_body,
+       previous_scheduled_for_utc, new_scheduled_for_utc, raw_metadata, sanitized_event_data
+     ) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $15::jsonb)`,
+    [
+      params.userId,
+      params.scheduledMessageId,
+      params.previousStatus,
+      params.newStatus,
+      params.changeSource,
+      params.actorUserId ?? null,
+      params.metaMessageId ?? null,
+      ts,
+      params.failureCode ?? null,
+      params.failureReason ?? null,
+      params.previousBody ?? null,
+      params.newBody ?? null,
+      params.previousScheduledForUtc ?? null,
+      params.newScheduledForUtc ?? null,
+      sanitized,
     ],
   );
 }
@@ -542,16 +690,19 @@ async function fetchSummaryCounts(
 ): Promise<MessageSummaryCounts> {
   const [draftRes, msgRes] = await Promise.all([
     client.query<{ drafts_count: string }>(
-      `SELECT COUNT(*)::text AS drafts_count FROM message_campaigns WHERE user_id = $1 AND status = 'DRAFT'`,
+      `SELECT COUNT(*)::text AS drafts_count
+       FROM message_campaigns
+       WHERE user_id = $1 AND status = 'DRAFT' AND archived_at IS NULL`,
       [userId],
     ),
     client.query<{ scheduled_count: string; sent_count: string; failed_count: string }>(
       `SELECT
-         COUNT(*) FILTER (WHERE status IN ('SCHEDULED', 'PROCESSING'))::text AS scheduled_count,
-         COUNT(*) FILTER (WHERE status IN ('SENT', 'DELIVERED', 'READ'))::text AS sent_count,
-         COUNT(*) FILTER (WHERE status = 'FAILED')::text AS failed_count
-       FROM scheduled_messages
-       WHERE user_id = $1`,
+         COUNT(*) FILTER (WHERE sm.status IN ('SCHEDULED', 'PROCESSING'))::text AS scheduled_count,
+         COUNT(*) FILTER (WHERE sm.status IN ('SENT', 'DELIVERED', 'READ'))::text AS sent_count,
+         COUNT(*) FILTER (WHERE sm.status = 'FAILED')::text AS failed_count
+       FROM scheduled_messages sm
+       JOIN message_campaigns mc ON mc.id = sm.campaign_id
+       WHERE sm.user_id = $1 AND sm.archived_at IS NULL AND mc.archived_at IS NULL`,
       [userId],
     ),
   ]);
@@ -580,7 +731,7 @@ export class PgMessagesRepository implements MessagesRepository {
       `SELECT id, waba_account_id, waba_id, phone_number_id, display_phone_number,
               business_display_name, connection_status, token_expires_at
        FROM whatsapp_connections
-       WHERE user_id = $1 AND disconnected_at IS NULL
+       WHERE user_id = $1 AND disconnected_at IS NULL AND archived_at IS NULL
        ORDER BY created_at DESC
        LIMIT 1`,
       [userId],
@@ -695,7 +846,7 @@ export class PgMessagesRepository implements MessagesRepository {
       let idx = 2;
 
       if (params.selectAllEligible) {
-        sqlConditions.push('c.is_active = TRUE');
+        sqlConditions.push('c.is_active = TRUE AND c.archived_at IS NULL');
       } else {
         const unionBranches: string[] = [];
         if (uniqueContactIds.length > 0) {
@@ -725,6 +876,7 @@ export class PgMessagesRepository implements MessagesRepository {
         validation_error: string | null;
         consent_status: ContactConsentStatus;
         is_active: boolean;
+        archived_at: Date | null;
         last_inbound_message_at: Date | null;
         tags_json: Array<{ id: string; name: string }> | null;
       }>(
@@ -737,6 +889,7 @@ export class PgMessagesRepository implements MessagesRepository {
            c.validation_error,
            c.consent_status,
            c.is_active,
+           c.archived_at,
            c.last_inbound_message_at,
            COALESCE(
              (
@@ -764,7 +917,8 @@ export class PgMessagesRepository implements MessagesRepository {
         validationStatus: row.validation_status,
         validationError: row.validation_error,
         consentStatus: row.consent_status,
-        isActive: row.is_active,
+        isActive: row.is_active && row.archived_at === null,
+        archivedAt: row.archived_at,
         lastInboundMessageAt: row.last_inbound_message_at,
         tags: Array.isArray(row.tags_json) ? row.tags_json : [],
       }));
@@ -811,7 +965,7 @@ export class PgMessagesRepository implements MessagesRepository {
                scheduled_for_utc = $14,
                timezone = $15,
                total_recipients = $16
-           WHERE id = $1 AND user_id = $2 AND status = 'DRAFT'
+           WHERE id = $1 AND user_id = $2 AND status = 'DRAFT' AND archived_at IS NULL
            RETURNING *`,
           [
             params.draftId,
@@ -872,28 +1026,206 @@ export class PgMessagesRepository implements MessagesRepository {
     });
   }
 
-  async getDraftCampaignById(userId: string, draftId: string): Promise<DraftCampaignRecord | null> {
+  async getDraftCampaignById(
+    userId: string,
+    draftId: string,
+    includeArchived = false,
+  ): Promise<DraftCampaignRecord | null> {
+    const archiveClause = includeArchived ? '' : ' AND archived_at IS NULL';
     const res = await queryDbAsUser<CampaignRow>(
       userId,
-      `SELECT * FROM message_campaigns WHERE id = $1 AND user_id = $2 LIMIT 1`,
+      `SELECT * FROM message_campaigns WHERE id = $1 AND user_id = $2${archiveClause} LIMIT 1`,
       [draftId, userId],
     );
     return res.rows[0] ? mapCampaignRow(res.rows[0]) : null;
   }
 
-  async deleteDraftCampaign(
+  async archiveDraftCampaign(
     userId: string,
     draftId: string,
     auditLog: AuditLogInput,
   ): Promise<boolean> {
     return withUserTransaction(userId, async (client) => {
-      const delRes = await client.query<{ id: string }>(
-        `DELETE FROM message_campaigns WHERE id = $1 AND user_id = $2 AND status = 'DRAFT' RETURNING id`,
+      const archiveRes = await client.query<{ id: string }>(
+        `UPDATE message_campaigns
+         SET archived_at = NOW(),
+             archived_by = $2,
+             archive_reason = 'Draft archived by user'
+         WHERE id = $1 AND user_id = $2 AND status = 'DRAFT' AND archived_at IS NULL
+         RETURNING id`,
         [draftId, userId],
       );
-      if ((delRes.rowCount ?? 0) === 0) return false;
+      if ((archiveRes.rowCount ?? 0) === 0) return false;
       await insertAuditRow(client, auditLog);
       return true;
+    });
+  }
+
+  async archiveScheduledMessage(
+    userId: string,
+    messageId: string,
+    auditLog: AuditLogInput,
+  ): Promise<boolean> {
+    return withUserTransaction(userId, async (client) => {
+      const lockRes = await client.query<ScheduledMessageRow>(
+        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 AND archived_at IS NULL FOR UPDATE`,
+        [messageId, userId],
+      );
+      const existing = lockRes.rows[0];
+      if (!existing || existing.status === 'PROCESSING') {
+        return false;
+      }
+
+      await client.query(
+        `UPDATE scheduled_messages
+         SET archived_at = NOW(),
+             archived_by = $2,
+             archive_reason = 'Archived from active user queue'
+         WHERE id = $1 AND user_id = $2`,
+        [messageId, userId],
+      );
+      await insertMessageStatusHistory(client, {
+        userId,
+        scheduledMessageId: messageId,
+        previousStatus: existing.status,
+        newStatus: existing.status,
+        changeSource: 'USER_ARCHIVE',
+        actorUserId: userId,
+        rawMetadata: { archivedByUser: true },
+      });
+      await insertAuditRow(client, auditLog);
+      return true;
+    });
+  }
+
+  async restoreUserMessageOrDraft(
+    userId: string,
+    id: string,
+    auditLog: AuditLogInput,
+  ): Promise<'RESTORED_MESSAGE' | 'RESTORED_DRAFT' | 'NOT_FOUND' | 'CONFLICT'> {
+    return withUserTransaction(userId, async (client) => {
+      const msgRes = await client.query<ScheduledMessageRow>(
+        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+        [id, userId],
+      );
+      const msg = msgRes.rows[0];
+      if (msg) {
+        if (!msg.archived_at) {
+          return 'CONFLICT';
+        }
+        await client.query(
+          `UPDATE scheduled_messages
+           SET archived_at = NULL, archived_by = NULL, archive_reason = NULL
+           WHERE id = $1 AND user_id = $2`,
+          [id, userId],
+        );
+        await client.query(
+          `UPDATE message_campaigns
+           SET archived_at = NULL, archived_by = NULL, archive_reason = NULL
+           WHERE id = $1 AND user_id = $2 AND archived_at IS NOT NULL`,
+          [msg.campaign_id, userId],
+        );
+        await insertMessageStatusHistory(client, {
+          userId,
+          scheduledMessageId: id,
+          previousStatus: msg.status,
+          newStatus: msg.status,
+          changeSource: 'USER_RESTORE',
+          actorUserId: userId,
+          rawMetadata: { restoredByUser: true },
+        });
+        await insertAuditRow(client, { ...auditLog, entityType: 'SCHEDULED_MESSAGE' });
+        return 'RESTORED_MESSAGE';
+      }
+
+      const campRes = await client.query<CampaignRow>(
+        `SELECT * FROM message_campaigns WHERE id = $1 AND user_id = $2 AND status = 'DRAFT' FOR UPDATE`,
+        [id, userId],
+      );
+      const draft = campRes.rows[0];
+      if (!draft) return 'NOT_FOUND';
+      if (!draft.archived_at) return 'CONFLICT';
+
+      await client.query(
+        `UPDATE message_campaigns
+         SET archived_at = NULL, archived_by = NULL, archive_reason = NULL
+         WHERE id = $1 AND user_id = $2`,
+        [id, userId],
+      );
+      await insertAuditRow(client, { ...auditLog, entityType: 'MESSAGE_CAMPAIGN' });
+      return 'RESTORED_DRAFT';
+    });
+  }
+
+  async listArchivedMessagesAndDrafts(params: {
+    userId: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<{
+    messages: ScheduledMessageRecord[];
+    drafts: DraftCampaignRecord[];
+    totalMessagesCount: number;
+    totalDraftsCount: number;
+  }> {
+    return withUserTransaction(params.userId, async (client) => {
+      const msgConditions = [
+        'sm.user_id = $1',
+        '(sm.archived_at IS NOT NULL OR mc.archived_at IS NOT NULL)',
+      ];
+      const draftConditions = [`user_id = $1`, `status = 'DRAFT'`, `archived_at IS NOT NULL`];
+      const msgValues: unknown[] = [params.userId];
+      const draftValues: unknown[] = [params.userId];
+
+      if (params.search && params.search.trim().length > 0) {
+        const pattern = `%${params.search.trim()}%`;
+        msgConditions.push(
+          `(sm.recipient_name ILIKE $2 OR sm.recipient_phone_e164 ILIKE $2 OR sm.rendered_body ILIKE $2)`,
+        );
+        msgValues.push(pattern);
+        draftConditions.push(
+          `(COALESCE(title, '') ILIKE $2 OR COALESCE(message_body, '') ILIKE $2 OR COALESCE(template_name, '') ILIKE $2)`,
+        );
+        draftValues.push(pattern);
+      }
+
+      const offset = (params.page - 1) * params.pageSize;
+      const msgWhere = `WHERE ${msgConditions.join(' AND ')}`;
+      const draftWhere = `WHERE ${draftConditions.join(' AND ')}`;
+
+      const [msgCountRes, draftCountRes, msgRowsRes, draftRowsRes] = await Promise.all([
+        client.query<{ total_count: string }>(
+          `SELECT COUNT(*)::text AS total_count
+           FROM scheduled_messages sm
+           JOIN message_campaigns mc ON mc.id = sm.campaign_id
+           ${msgWhere}`,
+          msgValues,
+        ),
+        client.query<{ total_count: string }>(
+          `SELECT COUNT(*)::text AS total_count FROM message_campaigns ${draftWhere}`,
+          draftValues,
+        ),
+        client.query<ScheduledMessageRow>(
+          `SELECT sm.*, mc.title AS campaign_title
+           FROM scheduled_messages sm
+           JOIN message_campaigns mc ON mc.id = sm.campaign_id
+           ${msgWhere}
+           ORDER BY COALESCE(sm.archived_at, mc.archived_at) DESC, sm.created_at DESC
+           LIMIT $${msgValues.length + 1} OFFSET $${msgValues.length + 2}`,
+          [...msgValues, params.pageSize, offset],
+        ),
+        client.query<CampaignRow>(
+          `SELECT * FROM message_campaigns ${draftWhere} ORDER BY archived_at DESC LIMIT $${draftValues.length + 1} OFFSET $${draftValues.length + 2}`,
+          [...draftValues, params.pageSize, offset],
+        ),
+      ]);
+
+      return {
+        messages: msgRowsRes.rows.map(mapScheduledMessageRow),
+        drafts: draftRowsRes.rows.map(mapCampaignRow),
+        totalMessagesCount: Number(msgCountRes.rows[0]?.total_count ?? 0),
+        totalDraftsCount: Number(draftCountRes.rows[0]?.total_count ?? 0),
+      };
     });
   }
 
@@ -942,7 +1274,7 @@ export class PgMessagesRepository implements MessagesRepository {
                timezone = $15,
                status = 'SCHEDULED',
                total_recipients = $16
-           WHERE id = $1 AND user_id = $2 AND status = 'DRAFT'
+           WHERE id = $1 AND user_id = $2 AND status = 'DRAFT' AND archived_at IS NULL
            RETURNING *`,
           [
             params.draftId,
@@ -1038,6 +1370,21 @@ export class PgMessagesRepository implements MessagesRepository {
           ...mapScheduledMessageRow(msgRes.rows[0]!),
           campaignTitle: campaignRow.title,
         });
+        await insertMessageStatusHistory(client, {
+          userId: params.userId,
+          scheduledMessageId: msgRes.rows[0]!.id,
+          previousStatus: null,
+          newStatus: 'SCHEDULED',
+          changeSource: 'SCHEDULED',
+          actorUserId: params.userId,
+          newBody: params.messageBody,
+          newScheduledForUtc: params.scheduledForUtc,
+          rawMetadata: {
+            campaignId: campaignRow.id,
+            recipientPhoneE164: recipient.phoneE164,
+            scheduleMode: params.scheduleMode,
+          },
+        });
       }
 
       await insertAuditRow(client, { ...params.auditLog, entityId: campaignRow.id });
@@ -1054,7 +1401,7 @@ export class PgMessagesRepository implements MessagesRepository {
     PaginatedResult<DraftCampaignRecord> & { totalPages: number; counts: MessageSummaryCounts }
   > {
     return withUserTransaction(params.userId, async (client) => {
-      const conditions = [`user_id = $1`, `status = 'DRAFT'`];
+      const conditions = [`user_id = $1`, `status = 'DRAFT'`, `archived_at IS NULL`];
       const values: unknown[] = [params.userId];
       let idx = 2;
 
@@ -1106,7 +1453,7 @@ export class PgMessagesRepository implements MessagesRepository {
     PaginatedResult<ScheduledMessageRecord> & { totalPages: number; counts: MessageSummaryCounts }
   > {
     return withUserTransaction(params.userId, async (client) => {
-      const conditions = ['sm.user_id = $1'];
+      const conditions = ['sm.user_id = $1', 'sm.archived_at IS NULL', 'mc.archived_at IS NULL'];
       const values: unknown[] = [params.userId];
       let idx = 2;
 
@@ -1177,17 +1524,98 @@ export class PgMessagesRepository implements MessagesRepository {
   async getScheduledMessageById(
     userId: string,
     messageId: string,
+    includeArchived = false,
   ): Promise<ScheduledMessageRecord | null> {
+    const archiveClause = includeArchived
+      ? ''
+      : ' AND sm.archived_at IS NULL AND mc.archived_at IS NULL';
     const res = await queryDbAsUser<ScheduledMessageRow>(
       userId,
       `SELECT sm.*, mc.title AS campaign_title
        FROM scheduled_messages sm
        JOIN message_campaigns mc ON mc.id = sm.campaign_id
-       WHERE sm.id = $1 AND sm.user_id = $2
+       WHERE sm.id = $1 AND sm.user_id = $2${archiveClause}
        LIMIT 1`,
       [messageId, userId],
     );
     return res.rows[0] ? mapScheduledMessageRow(res.rows[0]) : null;
+  }
+
+  async listMessageDeliveryAttempts(userId: string, messageId: string) {
+    const res = await queryDbAsUser<{
+      id: string;
+      attempt_number: number;
+      worker_id: string;
+      outcome: string;
+      http_status: number | null;
+      meta_message_id: string | null;
+      error_code: string | null;
+      error_message: string | null;
+      attempted_at: Date;
+    }>(
+      userId,
+      `SELECT id, attempt_number, worker_id, outcome, http_status, meta_message_id,
+              error_code, error_message, attempted_at
+       FROM message_delivery_attempts
+       WHERE scheduled_message_id = $1 AND user_id = $2
+       ORDER BY attempt_number ASC, attempted_at ASC`,
+      [messageId, userId],
+    );
+
+    return res.rows.map((row) => ({
+      id: row.id,
+      attemptNumber: row.attempt_number,
+      workerId: row.worker_id,
+      outcome: row.outcome,
+      httpStatus: row.http_status,
+      metaMessageId: row.meta_message_id,
+      errorCode: row.error_code,
+      errorMessage: row.error_message,
+      attemptedAt: row.attempted_at,
+    }));
+  }
+
+  async listMessageStatusHistory(userId: string, messageId: string) {
+    const res = await queryDbAsUser<{
+      id: string;
+      previous_status: string | null;
+      new_status: string;
+      change_source: string;
+      meta_message_id: string | null;
+      failure_code: string | null;
+      failure_reason: string | null;
+      previous_body: string | null;
+      new_body: string | null;
+      previous_scheduled_for_utc: Date | null;
+      new_scheduled_for_utc: Date | null;
+      created_at: Date;
+    }>(
+      userId,
+      `SELECT id, previous_status, new_status, COALESCE(event_source, change_source) AS change_source,
+              COALESCE(provider_message_id, meta_message_id) AS meta_message_id,
+              failure_code, failure_reason,
+              previous_body, new_body, previous_scheduled_for_utc,
+              new_scheduled_for_utc, created_at
+       FROM message_status_history
+       WHERE scheduled_message_id = $1 AND user_id = $2
+       ORDER BY COALESCE(event_timestamp, created_at) ASC, created_at ASC`,
+      [messageId, userId],
+    );
+
+    return res.rows.map((row) => ({
+      id: row.id,
+      previousStatus: row.previous_status,
+      newStatus: row.new_status,
+      changeSource: row.change_source,
+      metaMessageId: row.meta_message_id,
+      failureCode: row.failure_code,
+      failureReason: row.failure_reason,
+      previousBody: row.previous_body,
+      newBody: row.new_body,
+      previousScheduledForUtc: row.previous_scheduled_for_utc,
+      newScheduledForUtc: row.new_scheduled_for_utc,
+      createdAt: row.created_at,
+    }));
   }
 
   async updateScheduledMessage(params: {
@@ -1202,7 +1630,7 @@ export class PgMessagesRepository implements MessagesRepository {
   > {
     return withUserTransaction(params.userId, async (client) => {
       const lockRes = await client.query<ScheduledMessageRow>(
-        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 AND archived_at IS NULL FOR UPDATE`,
         [params.messageId, params.userId],
       );
       const existing = lockRes.rows[0];
@@ -1225,6 +1653,18 @@ export class PgMessagesRepository implements MessagesRepository {
         ],
       );
       await insertAuditRow(client, params.auditLog);
+      await insertMessageStatusHistory(client, {
+        userId: params.userId,
+        scheduledMessageId: params.messageId,
+        previousStatus: existing.status,
+        newStatus: updRes.rows[0]!.status,
+        changeSource: 'USER_EDIT',
+        actorUserId: params.userId,
+        previousBody: existing.rendered_body,
+        newBody: updRes.rows[0]!.rendered_body,
+        previousScheduledForUtc: existing.scheduled_for_utc,
+        newScheduledForUtc: updRes.rows[0]!.scheduled_for_utc,
+      });
       return { status: 'UPDATED', message: mapScheduledMessageRow(updRes.rows[0]!) };
     });
   }
@@ -1238,7 +1678,7 @@ export class PgMessagesRepository implements MessagesRepository {
   > {
     return withUserTransaction(userId, async (client) => {
       const lockRes = await client.query<ScheduledMessageRow>(
-        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 AND archived_at IS NULL FOR UPDATE`,
         [messageId, userId],
       );
       const existing = lockRes.rows[0];
@@ -1255,6 +1695,14 @@ export class PgMessagesRepository implements MessagesRepository {
         [messageId, userId],
       );
 
+      await insertMessageStatusHistory(client, {
+        userId,
+        scheduledMessageId: messageId,
+        previousStatus: existing.status,
+        newStatus: 'CANCELLED',
+        changeSource: 'USER_CANCEL',
+        actorUserId: userId,
+      });
       await recomputeCampaignRollupStatus(client, existing.campaign_id);
       await insertAuditRow(client, auditLog);
       return { status: 'CANCELLED', message: mapScheduledMessageRow(updRes.rows[0]!) };
@@ -1271,7 +1719,7 @@ export class PgMessagesRepository implements MessagesRepository {
   > {
     return withUserTransaction(params.userId, async (client) => {
       const lockRes = await client.query<ScheduledMessageRow>(
-        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT * FROM scheduled_messages WHERE id = $1 AND user_id = $2 AND archived_at IS NULL FOR UPDATE`,
         [params.messageId, params.userId],
       );
       const existing = lockRes.rows[0];
@@ -1302,6 +1750,15 @@ export class PgMessagesRepository implements MessagesRepository {
         [params.messageId, params.userId, params.newIdempotencyKey],
       );
 
+      await insertMessageStatusHistory(client, {
+        userId: params.userId,
+        scheduledMessageId: params.messageId,
+        previousStatus: existing.status,
+        newStatus: 'SCHEDULED',
+        changeSource: 'USER_RETRY',
+        actorUserId: params.userId,
+        newScheduledForUtc: updRes.rows[0]!.scheduled_for_utc,
+      });
       await recomputeCampaignRollupStatus(client, existing.campaign_id);
       await insertAuditRow(client, params.auditLog);
       return { status: 'REQUEUED', message: mapScheduledMessageRow(updRes.rows[0]!) };
@@ -1317,12 +1774,17 @@ export class PgMessagesRepository implements MessagesRepository {
         `WITH due AS (
            SELECT sm.id
            FROM scheduled_messages sm
+           JOIN message_campaigns mc ON mc.id = sm.campaign_id
            JOIN users u ON u.id = sm.user_id
            WHERE sm.status = 'SCHEDULED'
+             AND sm.archived_at IS NULL
+             AND mc.archived_at IS NULL
+             AND sm.meta_message_id IS NULL
              AND sm.scheduled_for_utc <= NOW()
              AND (sm.next_retry_at IS NULL OR sm.next_retry_at <= NOW())
              AND (sm.lock_expires_at IS NULL OR sm.lock_expires_at < NOW())
              AND u.account_status = 'APPROVED'
+             AND u.archived_at IS NULL
              AND u.deleted_at IS NULL
            ORDER BY sm.scheduled_for_utc ASC
            FOR UPDATE OF sm SKIP LOCKED
@@ -1338,6 +1800,16 @@ export class PgMessagesRepository implements MessagesRepository {
          RETURNING sm.*`,
         [limit, workerId],
       );
+      for (const claimedRow of res.rows) {
+        await insertMessageStatusHistory(client, {
+          userId: claimedRow.user_id,
+          scheduledMessageId: claimedRow.id,
+          previousStatus: 'SCHEDULED',
+          newStatus: 'PROCESSING',
+          changeSource: 'WORKER_CLAIM',
+          rawMetadata: { workerId },
+        });
+      }
       return res.rows.map(mapScheduledMessageRow);
     });
   }
@@ -1387,10 +1859,13 @@ export class PgMessagesRepository implements MessagesRepository {
     return withTransaction(async (client) => {
       const lockRes = await client.query<
         ScheduledMessageRow & {
+          campaign_archived_at: Date | null;
           user_account_status: AccountStatus;
+          user_archived_at: Date | null;
           user_deleted_at: Date | null;
           connection_status: WhatsAppConnectionStatus;
           connection_disconnected_at: Date | null;
+          connection_archived_at: Date | null;
           phone_number_id: string;
           waba_id: string;
           encrypted_access_token: string | null;
@@ -1399,6 +1874,7 @@ export class PgMessagesRepository implements MessagesRepository {
           key_version: string | null;
           contact_exists: boolean;
           contact_is_active: boolean | null;
+          contact_archived_at: Date | null;
           contact_validation_status: ContactValidationStatus | null;
           contact_consent_status: ContactConsentStatus | null;
           contact_phone_e164: string | null;
@@ -1408,10 +1884,13 @@ export class PgMessagesRepository implements MessagesRepository {
       >(
         `SELECT
            sm.*,
+           mc.archived_at AS campaign_archived_at,
            u.account_status AS user_account_status,
+           u.archived_at AS user_archived_at,
            u.deleted_at AS user_deleted_at,
            wc.connection_status,
            wc.disconnected_at AS connection_disconnected_at,
+           wc.archived_at AS connection_archived_at,
            wc.phone_number_id,
            wc.waba_id,
            wcc.encrypted_access_token,
@@ -1420,12 +1899,14 @@ export class PgMessagesRepository implements MessagesRepository {
            wcc.key_version,
            (c.id IS NOT NULL) AS contact_exists,
            c.is_active AS contact_is_active,
+           c.archived_at AS contact_archived_at,
            c.validation_status AS contact_validation_status,
            c.consent_status AS contact_consent_status,
            c.phone_e164 AS contact_phone_e164,
            c.last_inbound_message_at AS contact_last_inbound_at,
            tpl.status AS template_status
          FROM scheduled_messages sm
+         JOIN message_campaigns mc ON mc.id = sm.campaign_id
          JOIN users u ON u.id = sm.user_id
          JOIN whatsapp_connections wc ON wc.id = sm.whatsapp_connection_id
          LEFT JOIN whatsapp_connection_credentials wcc ON wcc.connection_id = wc.id
@@ -1441,10 +1922,11 @@ export class PgMessagesRepository implements MessagesRepository {
 
       const ctx: WorkerExecutionContext = {
         message: mapScheduledMessageRow(row),
+        messageArchivedAt: row.archived_at ?? row.campaign_archived_at ?? null,
         userAccountStatus: row.user_account_status,
-        userDeletedAt: row.user_deleted_at,
+        userDeletedAt: row.user_archived_at ?? row.user_deleted_at,
         connectionStatus: row.connection_status,
-        connectionDisconnectedAt: row.connection_disconnected_at,
+        connectionDisconnectedAt: row.connection_archived_at ?? row.connection_disconnected_at,
         phoneNumberId: row.phone_number_id,
         wabaId: row.waba_id,
         encryptedAccessToken: row.encrypted_access_token,
@@ -1452,7 +1934,8 @@ export class PgMessagesRepository implements MessagesRepository {
         tokenAuthTag: row.token_auth_tag,
         keyVersion: row.key_version,
         contactExists: row.contact_exists,
-        contactIsActive: row.contact_is_active,
+        contactIsActive: row.contact_is_active === true && row.contact_archived_at === null,
+        contactArchivedAt: row.contact_archived_at,
         contactValidationStatus: row.contact_validation_status,
         contactConsentStatus: row.contact_consent_status,
         contactPhoneE164: row.contact_phone_e164,
@@ -1535,6 +2018,22 @@ export class PgMessagesRepository implements MessagesRepository {
             update.failedAt ?? null,
           ],
         );
+        await insertMessageStatusHistory(client, {
+          userId: row.user_id,
+          scheduledMessageId,
+          previousStatus: row.status,
+          newStatus: update.status,
+          changeSource:
+            update.status === 'FAILED' && update.failureCode === 'CREDENTIALS_DECRYPT_FAILED'
+              ? 'SYSTEM_BLOCK'
+              : 'WORKER_SEND',
+          metaMessageId: update.metaMessageId ?? updRes.rows[0]!.meta_message_id,
+          failureCode: update.failureCode ?? null,
+          failureReason: update.failureReason ?? null,
+          rawMetadata: {
+            retryCount: updRes.rows[0]!.retry_count,
+          },
+        });
         await recomputeCampaignRollupStatus(client, row.campaign_id);
         return mapScheduledMessageRow(updRes.rows[0]!);
       };
@@ -1558,7 +2057,7 @@ export class PgMessagesRepository implements MessagesRepository {
       const row = lockRes.rows[0];
       if (!row) return null;
 
-      // Monotonic status precedence: SENT -> DELIVERED -> READ (never downgrade delivered/read)
+      // Monotonic status precedence: SENT -> DELIVERED -> READ; never downgrade DELIVERED/READ to FAILED or lower status
       const rank: Record<ScheduledMessageStatus, number> = {
         DRAFT: 0,
         SCHEDULED: 1,
@@ -1572,7 +2071,34 @@ export class PgMessagesRepository implements MessagesRepository {
       const currentRank = rank[row.status];
       const nextRank = rank[params.status];
 
-      if (params.status !== 'FAILED' && nextRank < currentRank) {
+      const isTerminalState = row.status === 'READ' || row.status === 'CANCELLED';
+      const isDeliveredBlockedDowngrade = row.status === 'DELIVERED' && params.status !== 'READ';
+      const isDuplicateOrLowerFailed =
+        params.status === 'FAILED' &&
+        (row.status === 'FAILED' || row.status === 'DELIVERED' || row.status === 'READ');
+      const isDuplicateOrLowerProgression = params.status !== 'FAILED' && nextRank <= currentRank;
+
+      if (
+        isTerminalState ||
+        isDeliveredBlockedDowngrade ||
+        isDuplicateOrLowerFailed ||
+        isDuplicateOrLowerProgression
+      ) {
+        await insertMessageStatusHistory(client, {
+          userId: row.user_id,
+          scheduledMessageId: row.id,
+          previousStatus: row.status,
+          newStatus: row.status,
+          changeSource: 'META_WEBHOOK',
+          metaMessageId: params.metaMessageId,
+          eventTimestamp: params.eventTimestamp,
+          failureCode: params.failureCode ?? null,
+          failureReason: params.failureReason ?? null,
+          rawMetadata: {
+            ignoredOutOfOrderStatus: params.status,
+            eventTimestamp: params.eventTimestamp.toISOString(),
+          },
+        });
         return mapScheduledMessageRow(row);
       }
 
@@ -1595,9 +2121,170 @@ export class PgMessagesRepository implements MessagesRepository {
           params.failureReason ?? null,
         ],
       );
+      await insertMessageStatusHistory(client, {
+        userId: row.user_id,
+        scheduledMessageId: row.id,
+        previousStatus: row.status,
+        newStatus: params.status,
+        changeSource: 'META_WEBHOOK',
+        metaMessageId: params.metaMessageId,
+        eventTimestamp: params.eventTimestamp,
+        failureCode: params.failureCode ?? null,
+        failureReason: params.failureReason ?? null,
+        rawMetadata: {
+          eventTimestamp: params.eventTimestamp.toISOString(),
+        },
+      });
       await recomputeCampaignRollupStatus(client, row.campaign_id);
       return mapScheduledMessageRow(updRes.rows[0]!);
     });
+  }
+
+  async recordInboundWhatsAppMessages(
+    events: Array<{
+      phoneNumberId: string;
+      fromPhoneE164: string;
+      metaMessageId: string;
+      messageType: string;
+      messageBody: string | null;
+      receivedAt: Date;
+      rawPayloadSanitized: Record<string, unknown>;
+    }>,
+  ): Promise<{ recordedCount: number; optOutCount: number }> {
+    if (events.length === 0) {
+      return { recordedCount: 0, optOutCount: 0 };
+    }
+
+    return withTransaction(async (client) => {
+      let recordedCount = 0;
+      let optOutCount = 0;
+
+      for (const ev of events) {
+        const connRes = await client.query<{ id: string; user_id: string }>(
+          `SELECT id, user_id
+           FROM whatsapp_connections
+           WHERE phone_number_id = $1 AND disconnected_at IS NULL
+           ORDER BY connected_at DESC
+           LIMIT 1`,
+          [ev.phoneNumberId],
+        );
+        const conn = connRes.rows[0];
+        if (!conn) {
+          continue;
+        }
+
+        const contactRes = await client.query<{
+          id: string;
+          full_name: string;
+          consent_status: string;
+        }>(
+          `SELECT id, full_name, consent_status
+           FROM contacts
+           WHERE user_id = $1 AND phone_e164 = $2 AND archived_at IS NULL
+           LIMIT 1`,
+          [conn.user_id, ev.fromPhoneE164],
+        );
+        const contact = contactRes.rows[0] ?? null;
+
+        const insertRes = await client.query<{ id: string }>(
+          `INSERT INTO inbound_whatsapp_messages (
+             user_id, whatsapp_connection_id, contact_id, from_phone_e164,
+             meta_message_id, message_type, message_body, raw_payload_sanitized, received_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+           ON CONFLICT (meta_message_id) DO NOTHING
+           RETURNING id`,
+          [
+            conn.user_id,
+            conn.id,
+            contact?.id ?? null,
+            ev.fromPhoneE164,
+            ev.metaMessageId,
+            ev.messageType,
+            ev.messageBody,
+            JSON.stringify(ev.rawPayloadSanitized),
+            ev.receivedAt,
+          ],
+        );
+
+        if ((insertRes.rowCount ?? 0) === 0) {
+          continue;
+        }
+        recordedCount++;
+
+        if (contact) {
+          const normalizedBody = (ev.messageBody ?? '').trim().toUpperCase();
+          const isOptOutKeyword = normalizedBody === 'STOP' || normalizedBody === 'UNSUBSCRIBE';
+
+          await client.query(
+            `UPDATE contacts
+             SET last_inbound_message_at = GREATEST(
+                   COALESCE(last_inbound_message_at, '-infinity'::timestamptz),
+                   $3::timestamptz
+                 ),
+                 consent_status = CASE WHEN $4 THEN 'OPTED_OUT' ELSE consent_status END,
+                 opt_out_at = CASE WHEN $4 THEN COALESCE(opt_out_at, $3::timestamptz) ELSE opt_out_at END,
+                 opt_out_reason = CASE WHEN $4 THEN 'Inbound WhatsApp opt-out keyword received' ELSE opt_out_reason END
+             WHERE id = $1 AND user_id = $2`,
+            [contact.id, conn.user_id, ev.receivedAt, isOptOutKeyword],
+          );
+
+          if (isOptOutKeyword && contact.consent_status !== 'OPTED_OUT') {
+            optOutCount++;
+            await client.query(
+              `INSERT INTO contact_consent_events (
+                 user_id, contact_id, contact_phone_e164, contact_name_snapshot,
+                 previous_status, new_status, consent_source, note_or_reason, recorded_by_user_id
+               ) VALUES ($1, $2, $3, $4, $5, 'OPTED_OUT', 'WhatsApp Inbound Webhook', 'Customer sent STOP/UNSUBSCRIBE via WhatsApp', NULL)`,
+              [
+                conn.user_id,
+                contact.id,
+                ev.fromPhoneE164,
+                contact.full_name,
+                contact.consent_status,
+              ],
+            );
+          }
+        }
+      }
+
+      return { recordedCount, optOutCount };
+    });
+  }
+
+  async getMessageNotificationContext(scheduledMessageId: string): Promise<{
+    userId: string;
+    userEmail: string;
+    userFullName: string;
+    emailDeliveryNotifications: boolean;
+    emailScheduleReminders: boolean;
+  } | null> {
+    const res = await queryDb<{
+      user_id: string;
+      email: string;
+      full_name: string;
+      email_delivery_notifications: boolean | null;
+      email_schedule_reminders: boolean | null;
+    }>(
+      `SELECT sm.user_id, u.email::text AS email, COALESCE(up.full_name, u.email::text) AS full_name,
+              unp.email_delivery_notifications, unp.email_schedule_reminders
+       FROM scheduled_messages sm
+       JOIN users u ON u.id = sm.user_id
+       LEFT JOIN user_profiles up ON up.user_id = sm.user_id
+       LEFT JOIN user_notification_preferences unp ON unp.user_id = sm.user_id
+       WHERE sm.id = $1
+       LIMIT 1`,
+      [scheduledMessageId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      userId: row.user_id,
+      userEmail: row.email,
+      userFullName: row.full_name,
+      emailDeliveryNotifications: row.email_delivery_notifications ?? true,
+      emailScheduleReminders: row.email_schedule_reminders ?? false,
+    };
   }
 }
 

@@ -5,17 +5,22 @@ import type {
   ChangePasswordPayload,
   ChangePasswordResponse,
   NotificationPreferencesResponse,
+  PaginatedInAppNotifications,
   PaginatedUserActivity,
   RequestChangeEmailOtpPayload,
   RequestChangeEmailOtpResponse,
   RequestChangePasswordOtpPayload,
   RequestChangePasswordOtpResponse,
+  RequestProfileChangeOtpPayload,
+  RequestProfileChangeOtpResponse,
   UpdateNotificationPreferencesPayload,
   UpdateProfilePayload,
   UserActivityCategory,
   UserDashboardOverview,
   UserProfileResponse,
   UserSessionItem,
+  VerifyProfileChangePayload,
+  VerifyProfileChangeResponse,
 } from '../types/userDashboard';
 
 export const userDashboardService = {
@@ -51,6 +56,33 @@ export const userDashboardService = {
   ): Promise<UserProfileResponse> {
     const response = await apiRequest<UserProfileResponse>('/account/profile', {
       method: 'PATCH',
+      body: payload,
+      csrfToken,
+    });
+    return response.data;
+  },
+
+  async requestProfileChangeOtp(
+    payload: RequestProfileChangeOtpPayload,
+    csrfToken: string,
+  ): Promise<RequestProfileChangeOtpResponse> {
+    const response = await apiRequest<RequestProfileChangeOtpResponse>(
+      '/account/change-profile/request-otp',
+      {
+        method: 'POST',
+        body: payload,
+        csrfToken,
+      },
+    );
+    return response.data;
+  },
+
+  async verifyProfileChangeOtp(
+    payload: VerifyProfileChangePayload,
+    csrfToken: string,
+  ): Promise<VerifyProfileChangeResponse> {
+    const response = await apiRequest<VerifyProfileChangeResponse>('/account/change-profile', {
+      method: 'POST',
       body: payload,
       csrfToken,
     });
@@ -157,6 +189,32 @@ export const userDashboardService = {
         csrfToken,
       },
     );
+    return response.data;
+  },
+
+  async listNotifications(params?: {
+    page?: number;
+    pageSize?: number;
+  }): Promise<PaginatedInAppNotifications> {
+    const query = new URLSearchParams({
+      page: String(params?.page ?? 1),
+      pageSize: String(params?.pageSize ?? 20),
+    });
+    const response = await apiRequest<PaginatedInAppNotifications>(
+      `/dashboard/notifications?${query.toString()}`,
+    );
+    return response.data;
+  },
+
+  async markNotificationsRead(
+    payload: { notificationId?: string; markAll?: boolean },
+    csrfToken: string,
+  ): Promise<{ updatedCount: number }> {
+    const response = await apiRequest<{ updatedCount: number }>('/dashboard/notifications/read', {
+      method: 'POST',
+      body: payload,
+      csrfToken,
+    });
     return response.data;
   },
 };

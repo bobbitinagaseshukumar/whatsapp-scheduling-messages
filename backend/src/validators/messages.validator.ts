@@ -165,9 +165,16 @@ export const claimDueJobsBodySchema = z
   })
   .strict();
 
+export const listArchivedUserMessagesQuerySchema = z.object({
+  search: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+});
+
 export type CheckEligibilityQuery = z.infer<typeof checkEligibilityQuerySchema>;
 export type CreateDraftBody = z.infer<typeof createDraftBodySchema>;
 export type ScheduleMessageBody = z.infer<typeof scheduleMessageBodySchema>;
 export type ListMessagesQuery = z.infer<typeof listMessagesQuerySchema>;
 export type EditMessageBody = z.infer<typeof editMessageBodySchema>;
 export type ClaimDueJobsBody = z.infer<typeof claimDueJobsBodySchema>;
+export type ListArchivedUserMessagesQuery = z.infer<typeof listArchivedUserMessagesQuerySchema>;

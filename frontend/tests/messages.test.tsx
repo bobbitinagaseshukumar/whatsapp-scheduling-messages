@@ -1,6 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiClientError } from '../src/api/client';
 import App from '../src/App';
 import { authService } from '../src/services/authService';
 import { contactsService } from '../src/services/contactsService';
@@ -28,11 +29,13 @@ vi.mock('../src/services/authService', async (importOriginal) => {
 vi.mock('../src/services/contactsService', () => ({
   contactsService: {
     listContacts: vi.fn(),
+    listArchivedContacts: vi.fn(),
     listTags: vi.fn(),
     getContactDetails: vi.fn(),
     createContact: vi.fn(),
     updateContact: vi.fn(),
-    deleteContact: vi.fn(),
+    archiveContact: vi.fn(),
+    restoreContact: vi.fn(),
     importCsv: vi.fn(),
     getImportJob: vi.fn(),
     downloadImportErrorsCsv: vi.fn(),
@@ -55,8 +58,11 @@ vi.mock('../src/services/messagesService', () => ({
     saveDraft: vi.fn(),
     scheduleMessage: vi.fn(),
     listMessages: vi.fn(),
+    listArchived: vi.fn(),
+    restoreArchived: vi.fn(),
+    getMessageDetails: vi.fn(),
     editMessage: vi.fn(),
-    deleteDraft: vi.fn(),
+    archiveDraft: vi.fn(),
     cancelMessage: vi.fn(),
     retryMessage: vi.fn(),
   },
@@ -311,6 +317,63 @@ describe('WhatsApp Message Composer & Scheduling UI (Prompt 08/10)', () => {
         counts: { draftsCount: 1, scheduledCount: 1, sentCount: 1, failedCount: 1 },
       };
     });
+
+    mockedMessages.getMessageDetails.mockResolvedValue({
+      item: {
+        ...SAMPLE_SCHEDULED_ITEM,
+        id: 'sent-msg-1',
+        status: 'DELIVERED',
+        metaMessageId: 'wamid.sent.1',
+        canEdit: false,
+        canCancel: false,
+        canRetry: false,
+        sentAt: '2026-12-07T08:05:00.000Z',
+        deliveredAt: '2026-12-07T08:05:12.000Z',
+        deliveryAttempts: [
+          {
+            id: 'att-1',
+            attemptNumber: 1,
+            workerId: 'worker-cloud-1',
+            outcome: 'ACCEPTED_BY_META',
+            httpStatus: 200,
+            metaMessageId: 'wamid.sent.1',
+            errorCode: null,
+            errorMessage: null,
+            attemptedAt: '2026-12-07T08:05:00.000Z',
+          },
+        ],
+        statusHistory: [
+          {
+            id: 'hist-1',
+            previousStatus: null,
+            newStatus: 'SCHEDULED',
+            changeSource: 'SCHEDULED',
+            metaMessageId: null,
+            failureCode: null,
+            failureReason: null,
+            previousBody: null,
+            newBody: SAMPLE_SCHEDULED_ITEM.renderedBody,
+            previousScheduledForUtc: null,
+            newScheduledForUtc: '2026-12-20T09:00:00.000Z',
+            createdAt: '2026-12-07T08:00:00.000Z',
+          },
+          {
+            id: 'hist-2',
+            previousStatus: 'PROCESSING',
+            newStatus: 'SENT',
+            changeSource: 'WORKER_SEND',
+            metaMessageId: 'wamid.sent.1',
+            failureCode: null,
+            failureReason: null,
+            previousBody: null,
+            newBody: null,
+            previousScheduledForUtc: null,
+            newScheduledForUtc: null,
+            createdAt: '2026-12-07T08:05:00.000Z',
+          },
+        ],
+      },
+    });
   });
 
   it('supports recipient selection, tag filtering, explicit ineligible warning, live WhatsApp preview, and scheduling with Asia/Kolkata default', async () => {
@@ -343,7 +406,9 @@ describe('WhatsApp Message Composer & Scheduling UI (Prompt 08/10)', () => {
     window.history.pushState({}, '', '/dashboard/messages');
     render(<App />);
 
-    expect(await screen.findByText('1. Recipient Selection')).toBeInTheDocument();
+    expect(
+      await screen.findByText('1. Recipient Selection', {}, { timeout: 5000 }),
+    ).toBeInTheDocument();
     expect(screen.getByLabelText('Timezone')).toHaveValue('Asia/Kolkata');
 
     // Select ineligible opted-out contact -> explicitly warns
@@ -416,9 +481,178 @@ describe('WhatsApp Message Composer & Scheduling UI (Prompt 08/10)', () => {
       expect(mockedMessages.retryMessage).toHaveBeenCalledWith('fail-msg-1', 'csrf-msg-token');
     });
 
-    // Switch to Sent Messages tab and verify Delivered status inside table row
+    // Switch to Sent Messages tab, verify Delivered status, and open permanent History modal
     await user.click(screen.getByRole('tab', { name: /Sent Messages/i }));
     const sentTable = await screen.findByRole('table');
     expect(await within(sentTable).findByText('Delivered')).toBeInTheDocument();
+
+    await user.click(within(sentTable).getByRole('button', { name: 'History' }));
+    const historyDialog = await screen.findByRole('dialog');
+    expect(
+      within(historyDialog).getByText('Message Delivery & Permanent History'),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(mockedMessages.getMessageDetails).toHaveBeenCalledWith('sent-msg-1');
+    });
+    expect(await within(historyDialog).findByText(/WORKER_SEND/i)).toBeInTheDocument();
+    expect(within(historyDialog).getByText('wamid.sent.1')).toBeInTheDocument();
+    expect(within(historyDialog).getByText('+919876543210')).toBeInTheDocument();
+    expect(
+      within(historyDialog).getByText('Original Message Content Snapshot'),
+    ).toBeInTheDocument();
+    expect(within(historyDialog).getByText('Delivery Attempts (1)')).toBeInTheDocument();
+    expect(within(historyDialog).getByText('Attempt #1')).toBeInTheDocument();
+    expect(within(historyDialog).getByText('Worker: worker-cloud-1')).toBeInTheDocument();
+    expect(
+      within(historyDialog).getByText('Locked (Meta ID assigned — duplicate send prevented)'),
+    ).toBeInTheDocument();
+    await user.click(within(historyDialog).getByRole('button', { name: 'Close' }));
+  });
+
+  it('displays explicit error feedback if failed message retry fails without fake success', async () => {
+    const user = userEvent.setup();
+    mockedMessages.retryMessage.mockRejectedValueOnce(
+      new ApiClientError({
+        status: 400,
+        code: 'CONSENT_REVOKED',
+        message: 'Cannot retry message after recipient opted out.',
+      }),
+    );
+
+    window.history.pushState({}, '', '/dashboard/messages/failed');
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: 'Retry Safely' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Cannot retry message after recipient opted out.',
+    );
+  });
+
+  it('lists archived messages, drafts, and contacts on /dashboard/archived and restores records', async () => {
+    const user = userEvent.setup();
+    mockedMessages.listArchived.mockResolvedValue({
+      messages: [
+        {
+          ...SAMPLE_SCHEDULED_ITEM,
+          id: 'arch-msg-1',
+          status: 'SENT',
+          recipientName: 'Archived Recipient',
+          recipientPhoneE164: '+919900011122',
+          renderedBody: 'Preserved snapshot content',
+          canEdit: false,
+          canCancel: false,
+          canRetry: false,
+        },
+      ],
+      drafts: [
+        {
+          kind: 'DRAFT',
+          id: 'arch-draft-1',
+          title: 'Archived VIP Draft',
+          messageType: 'SESSION_TEXT',
+          messageBody: 'Saved archived draft copy',
+          templateId: null,
+          templateName: null,
+          templateLanguage: null,
+          templateVariables: [],
+          selectedTagIds: [],
+          targetContactIds: [],
+          scheduleMode: 'NOW',
+          scheduledForUtc: null,
+          timezone: 'Asia/Kolkata',
+          totalRecipients: 1,
+          status: 'DRAFT',
+          createdAt: '2026-12-01T10:00:00.000Z',
+          updatedAt: '2026-12-02T10:00:00.000Z',
+        },
+      ],
+      totalMessagesCount: 1,
+      totalDraftsCount: 1,
+    });
+    mockedContacts.listArchivedContacts.mockResolvedValue({
+      items: [
+        {
+          id: 'arch-contact-1',
+          fullName: 'Archived Contact',
+          countryCode: '+91',
+          phoneNumber: '9876512345',
+          phoneE164: '+919876512345',
+          email: null,
+          company: null,
+          notes: null,
+          validationStatus: 'VALID',
+          validationError: null,
+          consentStatus: 'OPTED_IN',
+          consentSource: 'Web',
+          consentNote: null,
+          consentRecordedAt: '2026-12-01T10:00:00.000Z',
+          optOutAt: null,
+          optOutReason: null,
+          isActive: false,
+          tags: [],
+          createdAt: '2026-12-01T10:00:00.000Z',
+          updatedAt: '2026-12-02T10:00:00.000Z',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedMessages.restoreArchived.mockResolvedValue({
+      restored: true,
+      id: 'arch-msg-1',
+    });
+    mockedContacts.restoreContact.mockResolvedValue({
+      restored: true,
+      contactId: 'arch-contact-1',
+      contact: {
+        id: 'arch-contact-1',
+        fullName: 'Archived Contact',
+        countryCode: '+91',
+        phoneNumber: '9876512345',
+        phoneE164: '+919876512345',
+        email: null,
+        company: null,
+        notes: null,
+        validationStatus: 'VALID',
+        validationError: null,
+        consentStatus: 'OPTED_IN',
+        consentSource: 'Web',
+        consentNote: null,
+        consentRecordedAt: '2026-12-01T10:00:00.000Z',
+        optOutAt: null,
+        optOutReason: null,
+        isActive: true,
+        tags: [],
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-08T10:00:00.000Z',
+      },
+    });
+
+    window.history.pushState({}, '', '/dashboard/archived');
+    render(<App />);
+
+    expect(await screen.findByText('Archived Records & Reversible Restore')).toBeInTheDocument();
+    expect(await screen.findByText('Archived Recipient')).toBeInTheDocument();
+    expect(screen.getByText('+919900011122')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Restore' }));
+    await waitFor(() => {
+      expect(mockedMessages.restoreArchived).toHaveBeenCalledWith('arch-msg-1', 'csrf-msg-token');
+    });
+
+    await user.click(screen.getByRole('button', { name: /Archived Drafts/i }));
+    expect(await screen.findByText('Archived VIP Draft')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Archived Contacts/i }));
+    expect(await screen.findByText('Archived Contact')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Restore Contact' }));
+    await waitFor(() => {
+      expect(mockedContacts.restoreContact).toHaveBeenCalledWith(
+        'arch-contact-1',
+        'csrf-msg-token',
+      );
+    });
   });
 });

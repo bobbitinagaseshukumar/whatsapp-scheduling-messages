@@ -7,17 +7,18 @@ export function TermsPage() {
   usePageMeta({
     title: 'Terms of Service — WhatsApp Scheduler',
     description:
-      'Terms of Service placeholder outlining official WhatsApp Business eligibility, administrator approval, and compliance rules.',
+      'Terms of Service outlining official WhatsApp Business eligibility, administrator approval, and messaging compliance rules.',
   });
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-14 sm:px-6 lg:px-8">
-      <Badge tone="info">Policy Placeholder — Finalized in Prompt 10/10</Badge>
+      <Badge tone="info">Platform Terms &amp; Compliance</Badge>
       <h1 className="mt-3 text-3xl font-bold tracking-tight text-navy-900 sm:text-4xl">
         Terms of Service
       </h1>
       <p className="mt-3 text-sm text-slate-500">
-        This placeholder summarizes planned terms of use prior to final legal review in Prompt 10.
+        Key terms governing account approval, Official Meta WhatsApp Business Platform usage, and
+        recipient consent obligations.
       </p>
 
       <div className="mt-8 space-y-5">

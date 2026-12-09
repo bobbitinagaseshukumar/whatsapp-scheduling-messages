@@ -1,4 +1,4 @@
-import { MessageSquareText, Search, Trash2 } from 'lucide-react';
+import { Archive, MessageSquareText, Search } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AccountStatusBadge, PaginationBar } from '../../components/admin';
@@ -17,9 +17,10 @@ import {
 import { ADMIN_ROUTES } from '../../constants/routes';
 import {
   useAdminMessages,
-  useDeleteAdminMessageMutation,
-  usePurgeAdminMessagesMutation,
+  useArchiveAdminMessageMutation,
+  useBulkArchiveAdminMessagesMutation,
 } from '../../hooks/useAdmin';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import type { AdminScheduledMessageItem } from '../../types/admin';
 
@@ -43,40 +44,46 @@ function statusBadgeTone(status: string): 'success' | 'warning' | 'danger' | 'in
 export function AdminMessagesPage() {
   usePageMeta({
     title: 'Scheduled Messages Storage — Admin Portal',
-    description: 'Inspect scheduled message queue across accounts and remove unneeded records.',
+    description:
+      'Inspect scheduled message queue across accounts and reversibly archive records while preserving history.',
   });
 
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [searchInput, setSearchInput] = useState('');
+  const debouncedSearch = useDebouncedValue(searchInput, 250);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [confirmDelete, setConfirmDelete] = useState<
+  const [confirmArchive, setConfirmArchive] = useState<
     | { mode: 'single'; item: AdminScheduledMessageItem }
-    | { mode: 'purge'; status: string; olderThanDays?: number; title: string; description: string }
+    | { mode: 'bulk'; status: string; olderThanDays?: number; title: string; description: string }
     | null
   >(null);
+  const [archiveReason, setArchiveReason] = useState('');
 
   const messagesQuery = useAdminMessages({
     status: statusFilter,
-    search: searchInput.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
     page,
     pageSize,
   });
 
-  const deleteMutation = useDeleteAdminMessageMutation();
-  const purgeMutation = usePurgeAdminMessagesMutation();
+  const archiveMutation = useArchiveAdminMessageMutation();
+  const bulkArchiveMutation = useBulkArchiveAdminMessagesMutation();
 
-  const handleConfirmDelete = async () => {
-    if (!confirmDelete) return;
-    if (confirmDelete.mode === 'single') {
-      await deleteMutation.mutateAsync(confirmDelete.item.id);
+  const handleConfirmArchive = async () => {
+    if (!confirmArchive) return;
+    const reason = archiveReason.trim() || undefined;
+    if (confirmArchive.mode === 'single') {
+      await archiveMutation.mutateAsync({ messageId: confirmArchive.item.id, reason });
     } else {
-      await purgeMutation.mutateAsync({
-        status: confirmDelete.status,
-        olderThanDays: confirmDelete.olderThanDays,
+      await bulkArchiveMutation.mutateAsync({
+        status: confirmArchive.status,
+        olderThanDays: confirmArchive.olderThanDays,
+        reason,
       });
     }
-    setConfirmDelete(null);
+    setArchiveReason('');
+    setConfirmArchive(null);
   };
 
   const columns: Array<TableColumn<AdminScheduledMessageItem>> = [
@@ -153,10 +160,10 @@ export function AdminMessagesPage() {
           type="button"
           variant="danger"
           size="sm"
-          leftIcon={<Trash2 className="h-3.5 w-3.5" />}
-          onClick={() => setConfirmDelete({ mode: 'single', item: row })}
+          leftIcon={<Archive className="h-3.5 w-3.5" />}
+          onClick={() => setConfirmArchive({ mode: 'single', item: row })}
         >
-          Delete
+          Archive
         </Button>
       ),
     },
@@ -172,11 +179,11 @@ export function AdminMessagesPage() {
             </div>
             <div>
               <h2 className="text-sm font-semibold text-navy-900">
-                Scheduled Messages Storage Control
+                Scheduled Messages History &amp; Archive Control
               </h2>
               <p className="text-xs text-slate-500">
-                Review stored messages across all accounts and delete individual records or stale
-                batches to reclaim database storage.
+                Review scheduled and sent messages across all accounts or reversibly archive stale
+                items out of active lists while preserving immutable delivery history.
               </p>
             </div>
           </div>
@@ -186,40 +193,41 @@ export function AdminMessagesPage() {
               type="button"
               variant="outline"
               size="sm"
-              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+              leftIcon={<Archive className="h-3.5 w-3.5" />}
               onClick={() =>
-                setConfirmDelete({
-                  mode: 'purge',
-                  status: statusFilter,
+                setConfirmArchive({
+                  mode: 'bulk',
+                  status:
+                    statusFilter === 'SCHEDULED' || statusFilter === 'PROCESSING'
+                      ? 'SENT'
+                      : statusFilter,
                   title:
                     statusFilter === 'ALL'
-                      ? 'Delete All Stored Scheduled Messages'
-                      : `Delete ${statusFilter} Messages`,
+                      ? 'Archive Completed & Historical Messages'
+                      : `Archive ${statusFilter === 'SCHEDULED' || statusFilter === 'PROCESSING' ? 'SENT' : statusFilter} Messages`,
                   description:
-                    statusFilter === 'ALL'
-                      ? 'Deletes all non-processing scheduled messages from the database permanently.'
-                      : `Deletes all ${statusFilter} messages matching this status from the database permanently.`,
+                    'Reversibly archives completed/failed/cancelled messages out of active lists. Scheduled queue jobs and immutable delivery history are never deleted.',
                 })
               }
             >
-              {statusFilter === 'ALL' ? 'Clear All Stored' : `Clear ${statusFilter}`}
+              {statusFilter === 'ALL' ? 'Archive Historical' : `Archive ${statusFilter}`}
             </Button>
             <Button
               type="button"
               variant="outline"
               size="sm"
               onClick={() =>
-                setConfirmDelete({
-                  mode: 'purge',
+                setConfirmArchive({
+                  mode: 'bulk',
                   status: 'ALL',
                   olderThanDays: 30,
-                  title: 'Purge Messages Older Than 30 Days',
+                  title: 'Archive Messages Older Than 30 Days',
                   description:
-                    'Permanently deletes all non-processing message records created more than 30 days ago.',
+                    'Reversibly archives all non-queued message records created more than 30 days ago. They can be restored anytime from Archived Records.',
                 })
               }
             >
-              Clear Older Than 30d
+              Archive Older Than 30d
             </Button>
           </div>
         </div>
@@ -314,45 +322,60 @@ export function AdminMessagesPage() {
         </>
       )}
 
-      {confirmDelete && (
+      {confirmArchive && (
         <Modal
           isOpen
           onClose={() => {
-            if (!deleteMutation.isPending && !purgeMutation.isPending) {
-              setConfirmDelete(null);
+            if (!archiveMutation.isPending && !bulkArchiveMutation.isPending) {
+              setArchiveReason('');
+              setConfirmArchive(null);
             }
           }}
-          title={confirmDelete.mode === 'single' ? 'Delete Scheduled Message' : confirmDelete.title}
+          title={
+            confirmArchive.mode === 'single' ? 'Archive Scheduled Message' : confirmArchive.title
+          }
           description={
-            confirmDelete.mode === 'single'
-              ? `Permanently delete message to ${confirmDelete.item.recipientName} (${confirmDelete.item.recipientPhoneE164}) from database?`
-              : confirmDelete.description
+            confirmArchive.mode === 'single'
+              ? `Reversibly archive message to ${confirmArchive.item.recipientName} (${confirmArchive.item.recipientPhoneE164}) out of active lists?`
+              : confirmArchive.description
           }
           footer={
             <>
               <Button
                 type="button"
                 variant="outline"
-                disabled={deleteMutation.isPending || purgeMutation.isPending}
-                onClick={() => setConfirmDelete(null)}
+                disabled={archiveMutation.isPending || bulkArchiveMutation.isPending}
+                onClick={() => {
+                  setArchiveReason('');
+                  setConfirmArchive(null);
+                }}
               >
                 Cancel
               </Button>
               <Button
                 type="button"
                 variant="danger"
-                isLoading={deleteMutation.isPending || purgeMutation.isPending}
-                onClick={() => void handleConfirmDelete()}
+                isLoading={archiveMutation.isPending || bulkArchiveMutation.isPending}
+                onClick={() => void handleConfirmArchive()}
               >
-                Confirm Delete
+                Confirm Archive
               </Button>
             </>
           }
         >
-          <p className="text-sm text-slate-600">
-            This action removes the database record permanently and frees storage space. It cannot
-            be undone.
-          </p>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-600">
+              Recipient phone snapshots, message content, and delivery/status audit logs are
+              permanently preserved. You can restore archived messages anytime from Archived
+              Records.
+            </p>
+            <Input
+              label="Archive reason (optional)"
+              placeholder="e.g. Clear historical queue view"
+              value={archiveReason}
+              onChange={(e) => setArchiveReason(e.target.value)}
+            />
+          </div>
         </Modal>
       )}
     </div>

@@ -9,9 +9,11 @@ import type {
   ChangePasswordInput,
   RequestChangeEmailOtpInput,
   RequestChangePasswordOtpInput,
+  RequestProfileChangeOtpInput,
   UpdateNotificationPreferencesInput,
   UpdateProfileInput,
   UserActivityQuery,
+  VerifyProfileChangeOtpInput,
 } from '../validators/account.validator';
 
 export function createUserDashboardController(
@@ -59,6 +61,40 @@ export function createUserDashboardController(
           getRequestMeta(req),
         );
         res.status(200).json({ success: true, data: updated });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    requestProfileChangeOtp: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const result = await userDashboardService.requestProfileChangeOtp(
+          req.actor!.userId,
+          req.body as RequestProfileChangeOtpInput,
+          getRequestMeta(req),
+        );
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    verifyProfileChangeOtp: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const result = await userDashboardService.verifyAndApplyProfileChange(
+          req.actor!.userId,
+          req.body as VerifyProfileChangeOtpInput,
+          getRequestMeta(req),
+        );
+        res.status(200).json({ success: true, data: result });
       } catch (error) {
         next(error);
       }
@@ -183,6 +219,38 @@ export function createUserDashboardController(
           getRequestMeta(req),
         );
         res.status(200).json({ success: true, data: preferences });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listNotifications: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const query = req.query as unknown as { page?: number; pageSize?: number };
+        const result = await userDashboardService.listInAppNotifications({
+          userId: req.actor!.userId,
+          page: query.page,
+          pageSize: query.pageSize,
+        });
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    markNotificationsRead: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const body = req.body as { notificationId?: string; markAll?: boolean };
+        const result = await userDashboardService.markInAppNotificationsRead({
+          userId: req.actor!.userId,
+          notificationId: body.notificationId,
+          markAll: body.markAll,
+        });
+        res.status(200).json({ success: true, data: result });
       } catch (error) {
         next(error);
       }

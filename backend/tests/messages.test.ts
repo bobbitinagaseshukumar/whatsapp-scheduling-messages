@@ -67,6 +67,7 @@ const TEST_N8N_API_KEY = 'test-n8n-api-key-value';
 const TEST_N8N_SECRET = 'test-n8n-hmac-secret-value';
 const TEST_META_APP_SECRET = 'test-meta-app-secret-value';
 const TEST_META_VERIFY_TOKEN = 'test-meta-webhook-verify';
+const TEST_BREVO_WEBHOOK_SECRET = 'test-brevo-webhook-secret-value';
 
 function buildTestEnvConfig(): EnvConfig {
   return parseEnv({
@@ -80,6 +81,7 @@ function buildTestEnvConfig(): EnvConfig {
     META_CONFIG_ID: '987654321098765',
     META_APP_SECRET: TEST_META_APP_SECRET,
     META_WEBHOOK_VERIFY_TOKEN: TEST_META_VERIFY_TOKEN,
+    BREVO_WEBHOOK_SECRET: TEST_BREVO_WEBHOOK_SECRET,
   });
 }
 
@@ -165,13 +167,19 @@ class InMemoryMessagingPlatformStore
   public connections: WhatsAppConnectionWithCredentialsRecord[] = [];
   public templates: MessageTemplateRecord[] = [];
   public contacts: EligibilityCandidateContact[] = [];
-  public campaigns: DraftCampaignRecord[] = [];
+  public campaigns: Array<DraftCampaignRecord & { archivedAt?: Date | null }> = [];
   public messages: ScheduledMessageRecord[] = [];
   public deliveryAttempts: Array<{
+    id?: string;
     scheduledMessageId: string;
     attemptNumber: number;
+    workerId?: string;
     outcome: string;
+    httpStatus?: number | null;
+    metaMessageId?: string | null;
     errorCode: string | null;
+    errorMessage?: string | null;
+    attemptedAt?: Date;
   }> = [];
   public auditLogs: AuditLogInput[] = [];
 
@@ -363,9 +371,9 @@ class InMemoryMessagingPlatformStore
     userId: string,
     params: { contactIds: string[]; tagIds: string[]; selectAllEligible: boolean },
   ): Promise<{ contacts: EligibilityCandidateContact[]; missingContactIds: string[] }> {
-    const owned = this.contacts.filter((c) => c.userId === userId);
+    const owned = this.contacts.filter((c) => c.userId === userId && c.isActive && !c.archivedAt);
     if (params.selectAllEligible) {
-      return { contacts: owned.filter((c) => c.isActive), missingContactIds: [] };
+      return { contacts: owned, missingContactIds: [] };
     }
     const idSet = new Set(params.contactIds);
     const tagSet = new Set(params.tagIds);
@@ -450,19 +458,22 @@ class InMemoryMessagingPlatformStore
   }
 
   async getDraftCampaignById(userId: string, draftId: string): Promise<DraftCampaignRecord | null> {
-    return this.campaigns.find((c) => c.id === draftId && c.userId === userId) ?? null;
+    return (
+      this.campaigns.find((c) => c.id === draftId && c.userId === userId && !c.archivedAt) ?? null
+    );
   }
 
-  async deleteDraftCampaign(
+  async archiveDraftCampaign(
     userId: string,
     draftId: string,
     auditLog: AuditLogInput,
   ): Promise<boolean> {
-    const idx = this.campaigns.findIndex(
-      (c) => c.id === draftId && c.userId === userId && c.status === 'DRAFT',
+    const draft = this.campaigns.find(
+      (c) => c.id === draftId && c.userId === userId && c.status === 'DRAFT' && !c.archivedAt,
     );
-    if (idx === -1) return false;
-    this.campaigns.splice(idx, 1);
+    if (!draft) return false;
+    draft.archivedAt = new Date();
+    draft.updatedAt = new Date();
     this.auditLogs.push(auditLog);
     return true;
   }
@@ -580,9 +591,11 @@ class InMemoryMessagingPlatformStore
   }
 
   private getCounts(userId: string): MessageSummaryCounts {
-    const ownedMsgs = this.messages.filter((m) => m.userId === userId);
+    const ownedMsgs = this.messages.filter((m) => m.userId === userId && !m.archivedAt);
     return {
-      draftsCount: this.campaigns.filter((c) => c.userId === userId && c.status === 'DRAFT').length,
+      draftsCount: this.campaigns.filter(
+        (c) => c.userId === userId && c.status === 'DRAFT' && !c.archivedAt,
+      ).length,
       scheduledCount: ownedMsgs.filter((m) => ['SCHEDULED', 'PROCESSING'].includes(m.status))
         .length,
       sentCount: ownedMsgs.filter((m) => ['SENT', 'DELIVERED', 'READ'].includes(m.status)).length,
@@ -599,7 +612,7 @@ class InMemoryMessagingPlatformStore
     PaginatedResult<DraftCampaignRecord> & { totalPages: number; counts: MessageSummaryCounts }
   > {
     const filtered = this.campaigns.filter(
-      (c) => c.userId === params.userId && c.status === 'DRAFT',
+      (c) => c.userId === params.userId && c.status === 'DRAFT' && !c.archivedAt,
     );
     return {
       items: filtered.slice((params.page - 1) * params.pageSize, params.page * params.pageSize),
@@ -622,7 +635,7 @@ class InMemoryMessagingPlatformStore
   }): Promise<
     PaginatedResult<ScheduledMessageRecord> & { totalPages: number; counts: MessageSummaryCounts }
   > {
-    let list = this.messages.filter((m) => m.userId === params.userId);
+    let list = this.messages.filter((m) => m.userId === params.userId && !m.archivedAt);
     if (params.view === 'SCHEDULED') {
       list = list.filter((m) => ['SCHEDULED', 'PROCESSING'].includes(m.status));
     } else if (params.view === 'SENT') {
@@ -655,8 +668,112 @@ class InMemoryMessagingPlatformStore
   async getScheduledMessageById(
     userId: string,
     messageId: string,
+    includeArchived = false,
   ): Promise<ScheduledMessageRecord | null> {
-    return this.messages.find((m) => m.id === messageId && m.userId === userId) ?? null;
+    return (
+      this.messages.find(
+        (m) => m.id === messageId && m.userId === userId && (includeArchived || !m.archivedAt),
+      ) ?? null
+    );
+  }
+
+  async listMessageDeliveryAttempts(userId: string, messageId: string) {
+    const owned = this.messages.find((m) => m.id === messageId && m.userId === userId);
+    if (!owned) return [];
+    return this.deliveryAttempts
+      .filter((a) => a.scheduledMessageId === messageId)
+      .map((a) => ({
+        id: a.id ?? crypto.randomUUID(),
+        attemptNumber: a.attemptNumber,
+        workerId: a.workerId ?? 'test-worker',
+        outcome: a.outcome,
+        httpStatus: a.httpStatus ?? null,
+        metaMessageId: a.metaMessageId ?? null,
+        errorCode: a.errorCode,
+        errorMessage: a.errorMessage ?? null,
+        attemptedAt: a.attemptedAt ?? new Date(),
+      }));
+  }
+
+  async archiveScheduledMessage(
+    userId: string,
+    messageId: string,
+    auditLog: AuditLogInput,
+  ): Promise<boolean> {
+    const msg = this.messages.find(
+      (m) =>
+        m.id === messageId && m.userId === userId && !m.archivedAt && m.status !== 'PROCESSING',
+    );
+    if (!msg) return false;
+    msg.archivedAt = new Date();
+    msg.updatedAt = new Date();
+    this.auditLogs.push(auditLog);
+    return true;
+  }
+
+  async restoreUserMessageOrDraft(
+    userId: string,
+    id: string,
+    auditLog: AuditLogInput,
+  ): Promise<'RESTORED_MESSAGE' | 'RESTORED_DRAFT' | 'NOT_FOUND' | 'CONFLICT'> {
+    const msg = this.messages.find((m) => m.id === id && m.userId === userId);
+    if (msg) {
+      if (!msg.archivedAt) return 'CONFLICT';
+      msg.archivedAt = null;
+      msg.updatedAt = new Date();
+      this.auditLogs.push(auditLog);
+      return 'RESTORED_MESSAGE';
+    }
+    const draft = this.campaigns.find(
+      (c) => c.id === id && c.userId === userId && c.status === 'DRAFT',
+    );
+    if (draft) {
+      if (!draft.archivedAt) return 'CONFLICT';
+      draft.archivedAt = null;
+      draft.updatedAt = new Date();
+      this.auditLogs.push(auditLog);
+      return 'RESTORED_DRAFT';
+    }
+    return 'NOT_FOUND';
+  }
+
+  async listArchivedMessagesAndDrafts(params: {
+    userId: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<{
+    messages: ScheduledMessageRecord[];
+    drafts: DraftCampaignRecord[];
+    totalMessagesCount: number;
+    totalDraftsCount: number;
+  }> {
+    const q = params.search?.toLowerCase();
+    const msgs = this.messages.filter(
+      (m) =>
+        m.userId === params.userId &&
+        Boolean(m.archivedAt) &&
+        (!q ||
+          m.recipientName.toLowerCase().includes(q) ||
+          m.recipientPhoneE164.toLowerCase().includes(q) ||
+          m.renderedBody.toLowerCase().includes(q)),
+    );
+    const drfs = this.campaigns.filter(
+      (c) =>
+        c.userId === params.userId &&
+        c.status === 'DRAFT' &&
+        Boolean(c.archivedAt) &&
+        (!q ||
+          (c.title ?? '').toLowerCase().includes(q) ||
+          (c.messageBody ?? '').toLowerCase().includes(q)),
+    );
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      messages: msgs.slice(offset, offset + params.pageSize),
+      drafts: drfs.slice(offset, offset + params.pageSize),
+      totalMessagesCount: msgs.length,
+      totalDraftsCount: drfs.length,
+    };
   }
 
   async updateScheduledMessage(params: {
@@ -669,7 +786,9 @@ class InMemoryMessagingPlatformStore
   }): Promise<
     { status: 'UPDATED'; message: ScheduledMessageRecord } | { status: 'NOT_FOUND' | 'CONFLICT' }
   > {
-    const msg = this.messages.find((m) => m.id === params.messageId && m.userId === params.userId);
+    const msg = this.messages.find(
+      (m) => m.id === params.messageId && m.userId === params.userId && !m.archivedAt,
+    );
     if (!msg) return { status: 'NOT_FOUND' };
     if (msg.status !== 'SCHEDULED') return { status: 'CONFLICT' };
     if (params.renderedBody !== undefined) msg.renderedBody = params.renderedBody;
@@ -687,7 +806,9 @@ class InMemoryMessagingPlatformStore
   ): Promise<
     { status: 'CANCELLED'; message: ScheduledMessageRecord } | { status: 'NOT_FOUND' | 'CONFLICT' }
   > {
-    const msg = this.messages.find((m) => m.id === messageId && m.userId === userId);
+    const msg = this.messages.find(
+      (m) => m.id === messageId && m.userId === userId && !m.archivedAt,
+    );
     if (!msg) return { status: 'NOT_FOUND' };
     if (msg.status !== 'SCHEDULED') return { status: 'CONFLICT' };
     msg.status = 'CANCELLED';
@@ -705,9 +826,21 @@ class InMemoryMessagingPlatformStore
   }): Promise<
     { status: 'REQUEUED'; message: ScheduledMessageRecord } | { status: 'NOT_FOUND' | 'CONFLICT' }
   > {
-    const msg = this.messages.find((m) => m.id === params.messageId && m.userId === params.userId);
+    const msg = this.messages.find(
+      (m) => m.id === params.messageId && m.userId === params.userId && !m.archivedAt,
+    );
     if (!msg) return { status: 'NOT_FOUND' };
-    if (msg.status !== 'FAILED' || msg.metaMessageId !== null || msg.retryCount >= msg.maxRetries) {
+    const contact = msg.contactId
+      ? this.contacts.find((c) => c.id === msg.contactId && c.userId === params.userId)
+      : undefined;
+    if (
+      msg.status !== 'FAILED' ||
+      msg.metaMessageId !== null ||
+      msg.retryCount >= msg.maxRetries ||
+      !contact ||
+      !contact.isActive ||
+      Boolean(contact.archivedAt)
+    ) {
       return { status: 'CONFLICT' };
     }
     msg.status = 'SCHEDULED';
@@ -728,12 +861,14 @@ class InMemoryMessagingPlatformStore
   ): Promise<ScheduledMessageRecord[]> {
     const now = Date.now();
     const due = this.messages
-      .filter(
-        (m) =>
-          m.status === 'SCHEDULED' &&
-          m.scheduledForUtc.getTime() <= now &&
-          (!m.nextRetryAt || m.nextRetryAt.getTime() <= now),
-      )
+      .filter((m) => {
+        if (m.status !== 'SCHEDULED' || m.archivedAt) return false;
+        const user = this.users.find((u) => u.id === m.userId);
+        if (!user || user.deletedAt || user.accountStatus !== 'APPROVED') return false;
+        return (
+          m.scheduledForUtc.getTime() <= now && (!m.nextRetryAt || m.nextRetryAt.getTime() <= now)
+        );
+      })
       .slice(0, limit);
     for (const m of due) {
       m.status = 'PROCESSING';
@@ -784,6 +919,7 @@ class InMemoryMessagingPlatformStore
 
     const ctx: WorkerExecutionContext = {
       message: { ...msg },
+      messageArchivedAt: msg.archivedAt ?? null,
       userAccountStatus: user?.accountStatus ?? ACCOUNT_STATUSES.PENDING_APPROVAL,
       userDeletedAt: user?.deletedAt ?? null,
       connectionStatus: connWithCreds?.connection.connectionStatus ?? 'ERROR',
@@ -796,6 +932,7 @@ class InMemoryMessagingPlatformStore
       keyVersion: connWithCreds?.credentials.keyVersion ?? null,
       contactExists: Boolean(contact),
       contactIsActive: contact?.isActive ?? null,
+      contactArchivedAt: contact?.archivedAt ?? null,
       contactValidationStatus: contact?.validationStatus ?? null,
       contactConsentStatus: contact?.consentStatus ?? null,
       contactPhoneE164: contact?.phoneE164 ?? null,
@@ -806,15 +943,24 @@ class InMemoryMessagingPlatformStore
     const recordAttempt = async (attempt: {
       outcome: 'ACCEPTED_BY_META' | 'FAILED_RETRYABLE' | 'FAILED_PERMANENT' | 'BLOCKED_PRECHECK';
       workerId: string;
+      httpStatus?: number | null;
+      metaMessageId?: string | null;
       errorCode?: string | null;
+      errorMessage?: string | null;
     }) => {
       const attemptNum =
         this.deliveryAttempts.filter((a) => a.scheduledMessageId === msg.id).length + 1;
       this.deliveryAttempts.push({
+        id: crypto.randomUUID(),
         scheduledMessageId: msg.id,
         attemptNumber: attemptNum,
+        workerId: attempt.workerId,
         outcome: attempt.outcome,
+        httpStatus: attempt.httpStatus ?? null,
+        metaMessageId: attempt.metaMessageId ?? null,
         errorCode: attempt.errorCode ?? null,
+        errorMessage: attempt.errorMessage ?? null,
+        attemptedAt: new Date(),
       });
     };
 
@@ -843,6 +989,26 @@ class InMemoryMessagingPlatformStore
     return fn(ctx, { recordAttempt, updateJobState });
   }
 
+  public inboundMessages: Array<{
+    phoneNumberId: string;
+    fromPhoneE164: string;
+    metaMessageId: string;
+    messageType: string;
+    messageBody: string | null;
+    receivedAt: Date;
+  }> = [];
+  public emailLogs: Array<{
+    userId: string | null;
+    recipientEmail: string;
+    category: string;
+    providerMessageId?: string;
+    status: string;
+    errorMessage?: string;
+    dedupeKey?: string | null;
+  }> = [];
+  public inAppNotifications: Array<{ userId: string; category: string; title: string }> = [];
+  public deliveryNotificationsEnabled = true;
+
   async applyMetaWebhookStatus(params: {
     metaMessageId: string;
     status: 'SENT' | 'DELIVERED' | 'READ' | 'FAILED';
@@ -852,15 +1018,84 @@ class InMemoryMessagingPlatformStore
   }): Promise<ScheduledMessageRecord | null> {
     const msg = this.messages.find((m) => m.metaMessageId === params.metaMessageId);
     if (!msg) return null;
+
+    // Monotonic progression:
+    // READ & CANCELLED are strictly terminal.
+    // DELIVERED accepts ONLY READ (protects against late FAILED or SENT duplicates).
+    if (msg.status === 'READ' || msg.status === 'CANCELLED') {
+      return { ...msg };
+    }
+    if (msg.status === 'DELIVERED' && params.status !== 'READ') {
+      return { ...msg };
+    }
+    if (msg.status === params.status) {
+      return { ...msg };
+    }
+
     msg.status = params.status;
-    if (params.status === 'DELIVERED') msg.deliveredAt = params.eventTimestamp;
-    if (params.status === 'READ') msg.readAt = params.eventTimestamp;
+    if (params.status === 'SENT' && !msg.sentAt) msg.sentAt = params.eventTimestamp;
+    if (params.status === 'DELIVERED') msg.deliveredAt = msg.deliveredAt ?? params.eventTimestamp;
+    if (params.status === 'READ') {
+      msg.deliveredAt = msg.deliveredAt ?? params.eventTimestamp;
+      msg.readAt = msg.readAt ?? params.eventTimestamp;
+    }
     if (params.status === 'FAILED') {
       msg.failedAt = params.eventTimestamp;
       msg.failureCode = params.failureCode ?? null;
       msg.failureReason = params.failureReason ?? null;
     }
+    msg.updatedAt = new Date();
     return { ...msg };
+  }
+
+  async recordInboundWhatsAppMessages(
+    events: Array<{
+      phoneNumberId: string;
+      fromPhoneE164: string;
+      metaMessageId: string;
+      messageType: string;
+      messageBody: string | null;
+      receivedAt: Date;
+      rawPayloadSanitized: Record<string, unknown>;
+    }>,
+  ): Promise<{ recordedCount: number; optOutCount: number }> {
+    let recordedCount = 0;
+    let optOutCount = 0;
+    for (const ev of events) {
+      const conn = this.connections.find(
+        (c) => c.connection.phoneNumberId === ev.phoneNumberId && !c.connection.disconnectedAt,
+      );
+      if (!conn) continue;
+      if (this.inboundMessages.some((m) => m.metaMessageId === ev.metaMessageId)) continue;
+      this.inboundMessages.push(ev);
+      recordedCount++;
+      const contact = this.contacts.find(
+        (c) => c.userId === conn.connection.userId && c.phoneE164 === ev.fromPhoneE164,
+      );
+      if (contact) {
+        contact.lastInboundMessageAt = ev.receivedAt;
+        const normalized = (ev.messageBody ?? '').trim().toUpperCase();
+        if (normalized === 'STOP' || normalized === 'UNSUBSCRIBE') {
+          if (contact.consentStatus !== 'OPTED_OUT') optOutCount++;
+          contact.consentStatus = 'OPTED_OUT';
+        }
+      }
+    }
+    return { recordedCount, optOutCount };
+  }
+
+  async getMessageNotificationContext(scheduledMessageId: string) {
+    const msg = this.messages.find((m) => m.id === scheduledMessageId);
+    if (!msg) return null;
+    const user = this.users.find((u) => u.id === msg.userId);
+    if (!user) return null;
+    return {
+      userId: user.id,
+      userEmail: user.email,
+      userFullName: user.fullName,
+      emailDeliveryNotifications: this.deliveryNotificationsEnabled,
+      emailScheduleReminders: false,
+    };
   }
 }
 
@@ -1206,7 +1441,7 @@ describe('WhatsApp Message Composer, Scheduling, Meta Compliance & n8n Execution
       .set('X-CSRF-Token', aliceAuth.csrfToken);
     const tplId = store.templates.find((t) => t.status === 'APPROVED')!.id;
 
-    // 1. Save draft, list drafts, delete second draft cleanly
+    // 1. Save draft, archive second draft (non-destructive), list active drafts cleanly
     const draft1 = await aliceAuth.agent
       .post('/api/v1/messages')
       .set('X-CSRF-Token', aliceAuth.csrfToken)
@@ -1221,9 +1456,40 @@ describe('WhatsApp Message Composer, Scheduling, Meta Compliance & n8n Execution
     expect(draft1.status).toBe(201);
     const draftId = draft1.body.data.draft.id as string;
 
+    const draft2 = await aliceAuth.agent
+      .post('/api/v1/messages')
+      .set('X-CSRF-Token', aliceAuth.csrfToken)
+      .send({
+        title: 'Obsolete Draft',
+        messageType: 'TEMPLATE',
+        templateId: tplId,
+        templateVariables: ['Kiran', '#99'],
+        contactIds: [contactId],
+        timezone: 'Asia/Kolkata',
+      });
+    expect(draft2.status).toBe(201);
+    const draft2Id = draft2.body.data.draft.id as string;
+
+    // Legacy DELETE route on drafts/messages is removed (404)
+    expect(
+      (
+        await aliceAuth.agent
+          .delete(`/api/v1/messages/${draft2Id}`)
+          .set('X-CSRF-Token', aliceAuth.csrfToken)
+      ).status,
+    ).toBe(404);
+
+    // Reversibly archive draft2 -> disappears from active draft list, row kept with archivedAt
+    const archiveDraftRes = await aliceAuth.agent
+      .post(`/api/v1/messages/${draft2Id}/archive`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(archiveDraftRes.status).toBe(200);
+    expect(store.campaigns.find((c) => c.id === draft2Id)?.archivedAt).toBeInstanceOf(Date);
+
     const listDrafts = await aliceAuth.agent.get('/api/v1/messages?view=DRAFTS');
     expect(listDrafts.status).toBe(200);
     expect(listDrafts.body.data.items).toHaveLength(1);
+    expect(listDrafts.body.data.items[0].id).toBe(draftId);
 
     // Schedule NOW promoting draft
     const schedNow = await aliceAuth.agent
@@ -1340,7 +1606,31 @@ describe('WhatsApp Message Composer, Scheduling, Meta Compliance & n8n Execution
     expect(whRes.status).toBe(200);
     expect(whRes.body.data.updatedCount).toBe(1);
     expect(store.messages[0]?.status).toBe('DELIVERED');
-  });
+
+    // Monotonic READ progression after DELIVERED must advance, and late SENT/FAILED cannot downgrade READ
+    await messagesService.processMetaWebhookStatuses([
+      {
+        metaMessageId: sentRes.metaMessageId!,
+        status: 'read',
+        timestampEpochSec: Math.floor(Date.now() / 1000) + 5,
+      },
+      {
+        metaMessageId: sentRes.metaMessageId!,
+        status: 'delivered',
+        timestampEpochSec: Math.floor(Date.now() / 1000) + 6,
+      },
+      {
+        metaMessageId: sentRes.metaMessageId!,
+        status: 'failed',
+        timestampEpochSec: Math.floor(Date.now() / 1000) + 7,
+        errorCode: '131026',
+        errorMessage: 'Out of order noise',
+      },
+    ]);
+    expect(store.messages[0]?.status).toBe('READ');
+    expect(store.messages[0]?.readAt).toBeInstanceOf(Date);
+    expect(store.messages[0]?.deliveredAt).toBeInstanceOf(Date);
+  }, 15000);
 
   it('blocks dispatch precheck cleanly if contact opted out after scheduling and verifies 0007 migration RLS structure', async () => {
     const envCfg = buildTestEnvConfig();
@@ -1414,5 +1704,489 @@ describe('WhatsApp Message Composer, Scheduling, Meta Compliance & n8n Execution
     );
     expect(sql0007).toContain('FOR ALL USING (FALSE)');
     expect(sql0007).not.toMatch(/\bn8n\./i);
+  });
+
+  it('handles Meta inbound messages (opening 24h window & STOP opt-out), preserves DELIVERED against late FAILED webhooks, and dispatches deduplicated email alerts cleanly', async () => {
+    const envCfg = buildTestEnvConfig();
+    const cipher = new WhatsAppTokenCipher(envCfg);
+    const metaClient = new MockSchedulingMetaClient();
+    const store = new InMemoryMessagingPlatformStore();
+    const sentMailLog: Array<{ category: string; toEmail: string; subject: string }> = [];
+    const seenDedupeKeys = new Set<string>();
+    let failEmailNext = false;
+
+    const spyBrevo: BrevoEmailSender = {
+      sendEmail: async (reqPayload) => {
+        if (failEmailNext) {
+          failEmailNext = false;
+          throw new Error('Transient Brevo email outage');
+        }
+        sentMailLog.push({
+          category: reqPayload.category,
+          toEmail: reqPayload.toEmail,
+          subject: reqPayload.subject,
+        });
+        return { status: 'SENT', messageId: `<brevo-${sentMailLog.length}@example>` };
+      },
+    };
+
+    const messagesService = new MessagesService(store, store, metaClient, cipher, spyBrevo, {
+      recordEmailDelivery: async (entry) => {
+        store.emailLogs.push(entry);
+        if (entry.dedupeKey) seenDedupeKeys.add(entry.dedupeKey);
+      },
+      hasEmailDeliveryByDedupeKey: async (key) => seenDedupeKeys.has(key),
+      createInAppNotifications: async (items) => {
+        for (const item of items) {
+          store.inAppNotifications.push({
+            userId: item.userId,
+            category: item.category,
+            title: item.title,
+          });
+        }
+      },
+    });
+
+    const brevoEvents: Array<{ providerMessageId: string; eventStatus: string }> = [];
+    const authService = new AuthService({ repository: store, emailSender: spyBrevo });
+    const app = createApp({
+      authService,
+      messagesService,
+      envConfig: envCfg,
+      userDashboardRepository: {
+        recordBrevoWebhookEvents: async (events) => {
+          brevoEvents.push(
+            ...events.map((e) => ({
+              providerMessageId: e.providerMessageId,
+              eventStatus: e.eventStatus,
+            })),
+          );
+          return events.length;
+        },
+      },
+    });
+
+    const alice = await seedApprovedUserWithWhatsAppAndContacts(
+      store,
+      cipher,
+      'alice.notify@example.com',
+      '+91 98765 00008',
+    );
+    const contactId = crypto.randomUUID();
+    store.contacts.push({
+      id: contactId,
+      userId: alice.userId,
+      fullName: 'Window Customer',
+      phoneE164: '+14155553333',
+      validationStatus: 'VALID',
+      validationError: null,
+      consentStatus: 'OPTED_IN',
+      isActive: true,
+      lastInboundMessageAt: null, // No active 24h window yet
+      tags: [],
+    });
+
+    // Before inbound customer message, SESSION_TEXT is ineligible due to missing 24h window
+    const beforeEligibility = await messagesService.checkEligibility(alice.userId, {
+      messageType: 'SESSION_TEXT',
+      contactIds: [contactId],
+      tagIds: [],
+      selectAllEligible: false,
+    });
+    expect(beforeEligibility.summary.eligibleCount).toBe(0);
+    expect(beforeEligibility.ineligibleRecipients[0]?.code).toBe('META_24H_WINDOW_REQUIRED');
+
+    // 1. Signed Meta inbound webhook arrives from customer -> opens 24h window cleanly
+    const inboundPayload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                metadata: {
+                  phone_number_id: store.connections[0]!.connection.phoneNumberId,
+                },
+                messages: [
+                  {
+                    id: 'wamid.inbound.001',
+                    from: '14155553333',
+                    timestamp: String(Math.floor(Date.now() / 1000)),
+                    type: 'text',
+                    text: { body: 'Hi, checking my order status' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const inboundRaw = JSON.stringify(inboundPayload);
+    const inboundSig = `sha256=${crypto
+      .createHmac('sha256', TEST_META_APP_SECRET)
+      .update(inboundRaw)
+      .digest('hex')}`;
+
+    const inboundRes = await request(app)
+      .post('/api/v1/webhooks/meta')
+      .set('X-Hub-Signature-256', inboundSig)
+      .set('Content-Type', 'application/json')
+      .send(inboundRaw);
+    expect(inboundRes.status).toBe(200);
+    expect(inboundRes.body.data.inboundRecordedCount).toBe(1);
+
+    // Now 24h SESSION_TEXT window is open and eligible
+    const afterEligibility = await messagesService.checkEligibility(alice.userId, {
+      messageType: 'SESSION_TEXT',
+      contactIds: [contactId],
+      tagIds: [],
+      selectAllEligible: false,
+    });
+    expect(afterEligibility.summary.eligibleCount).toBe(1);
+
+    // Schedule and execute job -> sends Meta WhatsApp + deduplicated SCHEDULE_CONFIRMATION email
+    const scheduled = await messagesService.scheduleMessage(
+      alice.userId,
+      {
+        messageType: 'SESSION_TEXT',
+        messageBody: 'Thanks for reaching out!',
+        templateVariables: [],
+        contactIds: [contactId],
+        tagIds: [],
+        selectAllEligible: false,
+        scheduleMode: 'NOW',
+        timezone: 'UTC',
+      },
+      { ipAddress: null, userAgent: null, requestId: null },
+    );
+    const msgId = scheduled.scheduledMessages[0]!.id;
+
+    // Even if Brevo throws transiently, Meta WhatsApp executes once cleanly and never retries Meta
+    failEmailNext = true;
+    const execOutcome = await messagesService.executeScheduledJob(msgId, 'worker-email-test');
+    expect(execOutcome.outcome).toBe('SENT');
+    expect(metaClient.sentRequests).toHaveLength(1);
+
+    // Next normal job sends confirmation email cleanly
+    const secondScheduled = await messagesService.scheduleMessage(
+      alice.userId,
+      {
+        messageType: 'SESSION_TEXT',
+        messageBody: 'Second message notice',
+        templateVariables: [],
+        contactIds: [contactId],
+        tagIds: [],
+        selectAllEligible: false,
+        scheduleMode: 'NOW',
+        timezone: 'UTC',
+      },
+      { ipAddress: null, userAgent: null, requestId: null },
+    );
+    const secondExec = await messagesService.executeScheduledJob(
+      secondScheduled.scheduledMessages[0]!.id,
+      'worker-email-test',
+    );
+    expect(secondExec.outcome).toBe('SENT');
+    expect(
+      sentMailLog.filter(
+        (m) => m.category === 'SCHEDULE_CONFIRMATION' && m.toEmail === 'alice.notify@example.com',
+      ),
+    ).toHaveLength(1);
+
+    // Late FAILED webhook after DELIVERED does NOT downgrade status or emit failure email
+    const wamid2 = secondExec.metaMessageId!;
+    await messagesService.processMetaWebhookStatuses([
+      { metaMessageId: wamid2, status: 'delivered', timestampEpochSec: 1796630100 },
+      {
+        metaMessageId: wamid2,
+        status: 'failed',
+        timestampEpochSec: 1796630200,
+        errorCode: '131026',
+        errorMessage: 'Late noise',
+      },
+    ]);
+    expect(
+      store.messages.find((m) => m.id === secondScheduled.scheduledMessages[0]!.id)?.status,
+    ).toBe('DELIVERED');
+    expect(sentMailLog.some((m) => m.category === 'MESSAGE_FAILURE_ALERT')).toBe(false);
+
+    // 2. Inbound "STOP" keyword automatically revokes consent to OPTED_OUT
+    const stopPayload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                metadata: { phone_number_id: store.connections[0]!.connection.phoneNumberId },
+                messages: [
+                  {
+                    id: 'wamid.inbound.stop.002',
+                    from: '14155553333',
+                    timestamp: String(Math.floor(Date.now() / 1000) + 10),
+                    type: 'text',
+                    text: { body: 'STOP' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const stopRaw = JSON.stringify(stopPayload);
+    const stopSig = `sha256=${crypto
+      .createHmac('sha256', TEST_META_APP_SECRET)
+      .update(stopRaw)
+      .digest('hex')}`;
+    const stopRes = await request(app)
+      .post('/api/v1/webhooks/meta')
+      .set('X-Hub-Signature-256', stopSig)
+      .set('Content-Type', 'application/json')
+      .send(stopRaw);
+    expect(stopRes.status).toBe(200);
+    expect(stopRes.body.data.optOutCount).toBe(1);
+    expect(store.contacts.find((c) => c.id === contactId)?.consentStatus).toBe('OPTED_OUT');
+
+    // 3. Brevo delivery webhook enforces authentication and updates telemetry cleanly with Bearer secret
+    const brevoUnauthRes = await request(app)
+      .post('/api/v1/webhooks/brevo')
+      .send({
+        event: 'delivered',
+        'message-id': '<brevo-1@example>',
+        ts_epoch: Math.floor(Date.now() / 1000),
+      });
+    expect(brevoUnauthRes.status).toBe(401);
+
+    const brevoWhRes = await request(app)
+      .post('/api/v1/webhooks/brevo')
+      .set('Authorization', `Bearer ${TEST_BREVO_WEBHOOK_SECRET}`)
+      .send({
+        event: 'delivered',
+        'message-id': '<brevo-1@example>',
+        ts_epoch: Math.floor(Date.now() / 1000),
+      });
+    expect(brevoWhRes.status).toBe(200);
+  });
+
+  it('preserves recipient snapshots when contact is archived, blocks retries until contact restore, and executes cleanly after restore', async () => {
+    const envCfg = buildTestEnvConfig();
+    const cipher = new WhatsAppTokenCipher(envCfg);
+    const metaClient = new MockSchedulingMetaClient();
+    const store = new InMemoryMessagingPlatformStore();
+    const authService = new AuthService({ repository: store, emailSender: new StubBrevoSender() });
+    const messagesService = new MessagesService(store, store, metaClient, cipher);
+    const app = createApp({ authService, messagesService, envConfig: envCfg });
+
+    const alice = await seedApprovedUserWithWhatsAppAndContacts(
+      store,
+      cipher,
+      'alice.archive.retry@example.com',
+      '+91 98765 00044',
+    );
+    const contactId = crypto.randomUUID();
+    store.contacts.push({
+      id: contactId,
+      userId: alice.userId,
+      fullName: 'Archived Contact Snapshot',
+      phoneE164: '+919876500045',
+      validationStatus: 'VALID',
+      validationError: null,
+      consentStatus: 'OPTED_IN',
+      isActive: true,
+      archivedAt: null,
+      lastInboundMessageAt: new Date(),
+      tags: [],
+    });
+
+    const aliceAuth = await loginAgent(app, 'alice.archive.retry@example.com');
+    const schedRes = await aliceAuth.agent
+      .post('/api/v1/messages/schedule')
+      .set('X-CSRF-Token', aliceAuth.csrfToken)
+      .send({
+        messageType: 'SESSION_TEXT',
+        messageBody: 'Appointment update',
+        contactIds: [contactId],
+        scheduleMode: 'NOW',
+        timezone: 'UTC',
+      });
+    expect(schedRes.status).toBe(201);
+    const msgId = schedRes.body.data.scheduledMessages[0].id as string;
+
+    // Permanent Meta failure puts message in FAILED state without metaMessageId
+    metaClient.nextError = new AppError({
+      statusCode: 400,
+      code: 'META_RECIPIENT_INVALID',
+      message: 'Temporary issue',
+    });
+    await messagesService.executeScheduledJob(msgId, 'worker-archive-test');
+    expect(store.messages[0]?.status).toBe('FAILED');
+
+    // Archive contact -> scheduled message preserves recipientName & phoneE164 snapshot
+    const contactRef = store.contacts[0]!;
+    contactRef.isActive = false;
+    contactRef.archivedAt = new Date();
+
+    const listFailed = await aliceAuth.agent.get('/api/v1/messages?view=FAILED');
+    expect(listFailed.status).toBe(200);
+    expect(listFailed.body.data.items[0]).toMatchObject({
+      id: msgId,
+      recipientName: 'Archived Contact Snapshot',
+      recipientPhoneE164: '+919876500045',
+    });
+
+    // Retry must be blocked while recipient contact is archived
+    const blockedRetry = await aliceAuth.agent
+      .post(`/api/v1/messages/${msgId}/retry`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(blockedRetry.status).toBeGreaterThanOrEqual(400);
+    expect(blockedRetry.status).toBeLessThan(500);
+
+    // Restore contact -> retry succeeds cleanly
+    contactRef.isActive = true;
+    contactRef.archivedAt = null;
+    const restoredRetry = await aliceAuth.agent
+      .post(`/api/v1/messages/${msgId}/retry`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(restoredRetry.status).toBe(200);
+    expect(restoredRetry.body.data.message.status).toBe('SCHEDULED');
+  });
+
+  it('exposes deliveryAttempts in message details, emits DELIVERED notifications, and supports user archive/restore', async () => {
+    const envCfg = buildTestEnvConfig();
+    const cipher = new WhatsAppTokenCipher(envCfg);
+    const metaClient = new MockSchedulingMetaClient();
+    const store = new InMemoryMessagingPlatformStore();
+    const sentEmails: Array<{ category: string; toEmail: string }> = [];
+    const seenDedupe = new Set<string>();
+    const emailSender: BrevoEmailSender = {
+      sendEmail: async (req) => {
+        sentEmails.push({ category: req.category, toEmail: req.toEmail });
+        return { status: 'SENT', messageId: `<brevo-${sentEmails.length}@test>` };
+      },
+    };
+    const authService = new AuthService({ repository: store, emailSender });
+    const messagesService = new MessagesService(store, store, metaClient, cipher, emailSender, {
+      recordEmailDelivery: async (entry) => {
+        if (entry.dedupeKey) seenDedupe.add(entry.dedupeKey);
+        store.emailLogs.push(entry);
+      },
+      hasEmailDeliveryByDedupeKey: async (k) => seenDedupe.has(k),
+      createInAppNotifications: async (items) => {
+        store.inAppNotifications.push(
+          ...items.map((i) => ({ userId: i.userId, category: i.category, title: i.title })),
+        );
+      },
+    });
+    const app = createApp({ authService, messagesService, envConfig: envCfg });
+
+    const alice = await seedApprovedUserWithWhatsAppAndContacts(
+      store,
+      cipher,
+      'alice.history.archive@example.com',
+      '+91 98765 00077',
+    );
+    const contactId = crypto.randomUUID();
+    store.contacts.push({
+      id: contactId,
+      userId: alice.userId,
+      fullName: 'Audit Recipient',
+      phoneE164: '+919876500078',
+      validationStatus: 'VALID',
+      validationError: null,
+      consentStatus: 'OPTED_IN',
+      isActive: true,
+      archivedAt: null,
+      lastInboundMessageAt: new Date(),
+      tags: [],
+    });
+
+    const aliceAuth = await loginAgent(app, 'alice.history.archive@example.com');
+    const draftRes = await aliceAuth.agent
+      .post('/api/v1/messages')
+      .set('X-CSRF-Token', aliceAuth.csrfToken)
+      .send({
+        title: 'Restorable Draft',
+        messageType: 'SESSION_TEXT',
+        messageBody: 'Draft body',
+        contactIds: [contactId],
+        scheduleMode: 'NOW',
+        timezone: 'UTC',
+      });
+    expect(draftRes.status).toBe(201);
+    const draftId = (draftRes.body.data.draft?.id ??
+      draftRes.body.data.campaign?.id ??
+      draftRes.body.data.id) as string;
+    expect(draftId).toBeTruthy();
+
+    const schedRes = await aliceAuth.agent
+      .post('/api/v1/messages/schedule')
+      .set('X-CSRF-Token', aliceAuth.csrfToken)
+      .send({
+        messageType: 'SESSION_TEXT',
+        messageBody: 'Permanent history check',
+        contactIds: [contactId],
+        scheduleMode: 'NOW',
+        timezone: 'UTC',
+      });
+    expect(schedRes.status).toBe(201);
+    const msgId = schedRes.body.data.scheduledMessages[0].id as string;
+
+    const exec = await messagesService.executeScheduledJob(msgId, 'worker-phase-c');
+    expect(exec.outcome).toBe('SENT');
+
+    // Delivered webhook emits in-app + email delivery notification
+    await messagesService.processMetaWebhookStatuses([
+      { metaMessageId: exec.metaMessageId!, status: 'delivered', timestampEpochSec: 1796630500 },
+    ]);
+    expect(store.inAppNotifications.some((n) => n.category === 'MESSAGE_DELIVERED')).toBe(true);
+    expect(sentEmails.some((e) => e.category === 'MESSAGE_DELIVERED_ALERT')).toBe(true);
+
+    // GET /messages/:id includes worker deliveryAttempts alongside statusHistory
+    const detailsRes = await aliceAuth.agent.get(`/api/v1/messages/${msgId}`);
+    expect(detailsRes.status).toBe(200);
+    expect(detailsRes.body.data.item.deliveryAttempts).toHaveLength(1);
+    expect(detailsRes.body.data.item.deliveryAttempts[0]).toMatchObject({
+      attemptNumber: 1,
+      workerId: 'worker-phase-c',
+      outcome: 'ACCEPTED_BY_META',
+    });
+
+    // Archive both scheduled message & draft -> visible on /messages/archived -> restore both cleanly
+    const archMsgRes = await aliceAuth.agent
+      .post(`/api/v1/messages/${msgId}/archive`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(archMsgRes.status).toBe(200);
+
+    const archDraftRes = await aliceAuth.agent
+      .post(`/api/v1/messages/${draftId}/archive`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(archDraftRes.status).toBe(200);
+
+    // Details remain readable while archived
+    const archivedDetailsRes = await aliceAuth.agent.get(`/api/v1/messages/${msgId}`);
+    expect(archivedDetailsRes.status).toBe(200);
+
+    const archivedListRes = await aliceAuth.agent.get('/api/v1/messages/archived');
+    expect(archivedListRes.status).toBe(200);
+    expect(archivedListRes.body.data.messages).toHaveLength(1);
+    expect(archivedListRes.body.data.drafts).toHaveLength(1);
+
+    const restoreMsgRes = await aliceAuth.agent
+      .post(`/api/v1/messages/${msgId}/restore`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(restoreMsgRes.status).toBe(200);
+
+    const restoreDraftRes = await aliceAuth.agent
+      .post(`/api/v1/messages/${draftId}/restore`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(restoreDraftRes.status).toBe(200);
+
+    // Restoring already-active item conflicts cleanly
+    const doubleRestore = await aliceAuth.agent
+      .post(`/api/v1/messages/${msgId}/restore`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken);
+    expect(doubleRestore.status).toBe(409);
   });
 });

@@ -54,11 +54,11 @@ export function Modal({
       />
       <div
         className={cn(
-          'animate-fade-slide-up relative z-10 w-full rounded-2xl border border-slate-200 bg-white shadow-xl',
+          'animate-fade-slide-up relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl',
           SIZE_CLASSES[size],
         )}
       >
-        <div className="flex items-start justify-between border-b border-slate-100 px-6 py-4">
+        <div className="flex shrink-0 items-start justify-between border-b border-slate-100 px-6 py-4">
           <div>
             <h2 id="modal-title" className="text-lg font-semibold text-navy-900">
               {title}
@@ -74,9 +74,9 @@ export function Modal({
             <X className="h-5 w-5" />
           </button>
         </div>
-        <div className="px-6 py-5">{children}</div>
+        <div className="overflow-y-auto px-6 py-5">{children}</div>
         {footer && (
-          <div className="flex items-center justify-end gap-3 border-t border-slate-100 px-6 py-4">
+          <div className="flex shrink-0 items-center justify-end gap-3 border-t border-slate-100 px-6 py-4">
             {footer}
           </div>
         )}

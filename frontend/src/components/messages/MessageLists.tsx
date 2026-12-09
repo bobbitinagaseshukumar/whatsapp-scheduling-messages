@@ -1,20 +1,22 @@
 import {
   AlertTriangle,
+  Archive,
   CalendarClock,
   CheckCircle2,
   Edit2,
   FileText,
+  History,
   RefreshCw,
   Search,
   Send,
-  Trash2,
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
 import { Badge, Button, Card, EmptyState, Modal, Select, Skeleton, Table } from '../common';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import {
+  useArchiveDraft,
   useCancelMessage,
-  useDeleteDraft,
   useMessagesList,
   useRetryMessage,
 } from '../../hooks/useMessages';
@@ -24,6 +26,7 @@ import type {
   SafeScheduledMessageItem,
 } from '../../types/messages';
 import { EditScheduledMessageModal } from './EditScheduledMessageModal';
+import { MessageHistoryModal } from './MessageHistoryModal';
 import { MessageStatusBadge } from './MessageStatusBadge';
 
 function formatScheduledTime(isoUtc: string | null, timeZone?: string): string {
@@ -127,8 +130,15 @@ function ListPagination({
 function useViewQueryState(view: ApiMessageListView) {
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [statusFilter, setStatusFilter] = useState('ALL');
-  const query = useMessagesList({ view, status: statusFilter, search, page, pageSize: 20 });
+  const query = useMessagesList({
+    view,
+    status: statusFilter,
+    search: debouncedSearch,
+    page,
+    pageSize: 20,
+  });
   return {
     page,
     setPage,
@@ -149,6 +159,49 @@ function useViewQueryState(view: ApiMessageListView) {
   };
 }
 
+function ArchiveMessageConfirmModal({
+  message,
+  onClose,
+}: {
+  message: SafeScheduledMessageItem | null;
+  onClose: () => void;
+}) {
+  const archiveMutation = useArchiveDraft();
+
+  return (
+    <Modal
+      isOpen={Boolean(message)}
+      onClose={onClose}
+      title="Archive Message Record"
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" onClick={onClose}>
+            Keep Active
+          </Button>
+          <Button
+            type="button"
+            variant="danger"
+            isLoading={archiveMutation.isPending}
+            onClick={async () => {
+              if (!message) return;
+              await archiveMutation.mutateAsync(message.id);
+              onClose();
+            }}
+          >
+            Confirm Archive
+          </Button>
+        </div>
+      }
+    >
+      <p className="text-sm text-slate-600">
+        Move the message for{' '}
+        <strong>{message?.recipientName || message?.recipientPhoneE164}</strong> to your Archived
+        Records? You can restore it anytime, and permanent delivery logs remain preserved.
+      </p>
+    </Modal>
+  );
+}
+
 export function ScheduledMessagesTab({ onGoCompose }: { onGoCompose: () => void }) {
   const {
     page,
@@ -164,6 +217,7 @@ export function ScheduledMessagesTab({ onGoCompose }: { onGoCompose: () => void 
   } = useViewQueryState('SCHEDULED');
   const [editingMsg, setEditingMsg] = useState<SafeScheduledMessageItem | null>(null);
   const [cancellingMsg, setCancellingMsg] = useState<SafeScheduledMessageItem | null>(null);
+  const [historyMsg, setHistoryMsg] = useState<SafeScheduledMessageItem | null>(null);
   const cancelMutation = useCancelMessage();
 
   const items = (data?.items ?? []) as SafeScheduledMessageItem[];
@@ -269,6 +323,16 @@ export function ScheduledMessagesTab({ onGoCompose }: { onGoCompose: () => void 
                     <XCircle className="mr-1 h-3.5 w-3.5 text-rose-600" />
                     Cancel
                   </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    title={`View permanent history for ${msg.recipientName}`}
+                    onClick={() => setHistoryMsg(msg)}
+                  >
+                    <History className="mr-1 h-3.5 w-3.5 text-slate-600" />
+                    History
+                  </Button>
                 </div>
               ),
             },
@@ -284,6 +348,7 @@ export function ScheduledMessagesTab({ onGoCompose }: { onGoCompose: () => void 
       />
 
       <EditScheduledMessageModal message={editingMsg} onClose={() => setEditingMsg(null)} />
+      <MessageHistoryModal message={historyMsg} onClose={() => setHistoryMsg(null)} />
 
       <Modal
         isOpen={Boolean(cancellingMsg)}
@@ -335,8 +400,8 @@ export function DraftsTab({
 }) {
   const { page, setPage, search, setSearch, data, isLoading, isError, refetch } =
     useViewQueryState('DRAFTS');
-  const [deletingDraft, setDeletingDraft] = useState<SafeDraftCampaignItem | null>(null);
-  const deleteMutation = useDeleteDraft();
+  const [archivingDraft, setArchivingDraft] = useState<SafeDraftCampaignItem | null>(null);
+  const archiveMutation = useArchiveDraft();
 
   const drafts = (data?.items ?? []) as SafeDraftCampaignItem[];
 
@@ -416,10 +481,10 @@ export function DraftsTab({
                     type="button"
                     size="sm"
                     variant="ghost"
-                    onClick={() => setDeletingDraft(draft)}
+                    onClick={() => setArchivingDraft(draft)}
                   >
-                    <Trash2 className="mr-1 h-3.5 w-3.5 text-rose-600" />
-                    Delete
+                    <Archive className="mr-1 h-3.5 w-3.5 text-rose-600" />
+                    Archive
                   </Button>
                 </div>
               ),
@@ -436,32 +501,33 @@ export function DraftsTab({
       />
 
       <Modal
-        isOpen={Boolean(deletingDraft)}
-        onClose={() => setDeletingDraft(null)}
-        title="Delete Saved Draft"
+        isOpen={Boolean(archivingDraft)}
+        onClose={() => setArchivingDraft(null)}
+        title="Archive Saved Draft"
         size="sm"
         footer={
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setDeletingDraft(null)}>
+            <Button type="button" variant="outline" onClick={() => setArchivingDraft(null)}>
               Cancel
             </Button>
             <Button
               type="button"
               variant="danger"
-              isLoading={deleteMutation.isPending}
+              isLoading={archiveMutation.isPending}
               onClick={async () => {
-                if (!deletingDraft) return;
-                await deleteMutation.mutateAsync(deletingDraft.id);
-                setDeletingDraft(null);
+                if (!archivingDraft) return;
+                await archiveMutation.mutateAsync(archivingDraft.id);
+                setArchivingDraft(null);
               }}
             >
-              Confirm Delete
+              Confirm Archive
             </Button>
           </div>
         }
       >
         <p className="text-sm text-slate-600">
-          Delete draft <strong>{deletingDraft?.title || 'Untitled Draft'}</strong> permanently?
+          Archive draft <strong>{archivingDraft?.title || 'Untitled Draft'}</strong> out of active
+          drafts while retaining campaign history in the database?
         </p>
       </Modal>
     </Card>
@@ -481,6 +547,8 @@ export function SentMessagesTab() {
     isError,
     refetch,
   } = useViewQueryState('SENT');
+  const [historyMsg, setHistoryMsg] = useState<SafeScheduledMessageItem | null>(null);
+  const [archivingMsg, setArchivingMsg] = useState<SafeScheduledMessageItem | null>(null);
   const items = (data?.items ?? []) as SafeScheduledMessageItem[];
 
   return (
@@ -555,6 +623,34 @@ export function SentMessagesTab() {
               header: 'Delivery Status',
               render: (msg) => <MessageStatusBadge status={msg.status} />,
             },
+            {
+              key: 'history',
+              header: 'Actions',
+              render: (msg) => (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    title={`View permanent history for ${msg.recipientName}`}
+                    onClick={() => setHistoryMsg(msg)}
+                  >
+                    <History className="mr-1 h-3.5 w-3.5 text-slate-600" />
+                    History
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    title={`Archive message for ${msg.recipientName}`}
+                    onClick={() => setArchivingMsg(msg)}
+                  >
+                    <Archive className="mr-1 h-3.5 w-3.5 text-slate-600" />
+                    Archive
+                  </Button>
+                </div>
+              ),
+            },
           ]}
         />
       )}
@@ -565,6 +661,8 @@ export function SentMessagesTab() {
         totalCount={data?.totalCount ?? 0}
         onPageChange={setPage}
       />
+      <MessageHistoryModal message={historyMsg} onClose={() => setHistoryMsg(null)} />
+      <ArchiveMessageConfirmModal message={archivingMsg} onClose={() => setArchivingMsg(null)} />
     </Card>
   );
 }
@@ -583,6 +681,10 @@ export function FailedMessagesTab() {
     refetch,
   } = useViewQueryState('FAILED');
   const retryMutation = useRetryMessage();
+  const [historyMsg, setHistoryMsg] = useState<SafeScheduledMessageItem | null>(null);
+  const [archivingMsg, setArchivingMsg] = useState<SafeScheduledMessageItem | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
   const items = (data?.items ?? []) as SafeScheduledMessageItem[];
 
   return (
@@ -598,6 +700,15 @@ export function FailedMessagesTab() {
           { value: 'CANCELLED', label: 'Cancelled Only' },
         ]}
       />
+
+      {retryError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+        >
+          {retryError}
+        </div>
+      )}
 
       {isLoading ? (
         <Skeleton className="h-44 w-full rounded-xl" />
@@ -663,23 +774,60 @@ export function FailedMessagesTab() {
             {
               key: 'action',
               header: 'Action',
-              render: (msg) =>
-                msg.canRetry ? (
+              render: (msg) => (
+                <div className="flex flex-wrap items-center gap-2">
+                  {msg.canRetry ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      isLoading={retryMutation.isPending && retryingId === msg.id}
+                      onClick={async () => {
+                        setRetryError(null);
+                        setRetryingId(msg.id);
+                        try {
+                          await retryMutation.mutateAsync(msg.id);
+                        } catch (error) {
+                          setRetryError(
+                            error instanceof Error
+                              ? error.message
+                              : 'Unable to schedule retry safely.',
+                          );
+                        } finally {
+                          setRetryingId(null);
+                        }
+                      }}
+                    >
+                      <RefreshCw className="mr-1 h-3.5 w-3.5" />
+                      Retry Safely
+                    </Button>
+                  ) : (
+                    <span className="text-xs text-slate-400">
+                      {msg.status === 'CANCELLED' ? 'Cancelled' : 'Not eligible'}
+                    </span>
+                  )}
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
-                    isLoading={retryMutation.isPending}
-                    onClick={() => void retryMutation.mutateAsync(msg.id)}
+                    variant="ghost"
+                    title={`View permanent history for ${msg.recipientName}`}
+                    onClick={() => setHistoryMsg(msg)}
                   >
-                    <RefreshCw className="mr-1 h-3.5 w-3.5" />
-                    Retry Safely
+                    <History className="mr-1 h-3.5 w-3.5 text-slate-600" />
+                    History
                   </Button>
-                ) : (
-                  <span className="text-xs text-slate-400">
-                    {msg.status === 'CANCELLED' ? 'Cancelled' : 'Not eligible'}
-                  </span>
-                ),
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    title={`Archive message for ${msg.recipientName}`}
+                    onClick={() => setArchivingMsg(msg)}
+                  >
+                    <Archive className="mr-1 h-3.5 w-3.5 text-slate-600" />
+                    Archive
+                  </Button>
+                </div>
+              ),
             },
           ]}
         />
@@ -691,6 +839,125 @@ export function FailedMessagesTab() {
         totalCount={data?.totalCount ?? 0}
         onPageChange={setPage}
       />
+      <MessageHistoryModal message={historyMsg} onClose={() => setHistoryMsg(null)} />
+      <ArchiveMessageConfirmModal message={archivingMsg} onClose={() => setArchivingMsg(null)} />
+    </Card>
+  );
+}
+
+export function MessageHistoryTab() {
+  const {
+    page,
+    setPage,
+    search,
+    setSearch,
+    statusFilter,
+    setStatusFilter,
+    data,
+    isLoading,
+    isError,
+    refetch,
+  } = useViewQueryState('ALL');
+  const [historyMsg, setHistoryMsg] = useState<SafeScheduledMessageItem | null>(null);
+  const items = (data?.items ?? []) as SafeScheduledMessageItem[];
+
+  return (
+    <Card className="space-y-4">
+      <ListFilterToolbar
+        search={search}
+        onSearchChange={setSearch}
+        statusFilter={statusFilter}
+        onStatusFilterChange={setStatusFilter}
+        statusOptions={[
+          { value: 'ALL', label: 'All Message States' },
+          { value: 'SCHEDULED', label: 'Scheduled' },
+          { value: 'QUEUED', label: 'Queued' },
+          { value: 'PROCESSING', label: 'Processing' },
+          { value: 'SENT', label: 'Sent' },
+          { value: 'DELIVERED', label: 'Delivered' },
+          { value: 'READ', label: 'Read' },
+          { value: 'FAILED', label: 'Failed' },
+          { value: 'CANCELLED', label: 'Cancelled' },
+        ]}
+      />
+
+      {isLoading ? (
+        <Skeleton className="h-44 w-full rounded-xl" />
+      ) : isError ? (
+        <EmptyState
+          title="Could not load permanent history"
+          description="Retry fetching message audit records."
+          action={<Button onClick={() => void refetch()}>Retry</Button>}
+        />
+      ) : items.length === 0 ? (
+        <EmptyState
+          icon={<History className="h-6 w-6 text-slate-400" />}
+          title="No recorded messages yet"
+          description="Every scheduled, sent, failed, and cancelled message stays recorded here with immutable audit history."
+        />
+      ) : (
+        <Table<SafeScheduledMessageItem>
+          rowKey={(row) => row.id}
+          data={items}
+          columns={[
+            {
+              key: 'recipient',
+              header: 'Recipient & Message Snapshot',
+              className: 'max-w-xs',
+              render: (msg) => (
+                <div>
+                  <p className="font-medium text-navy-900">{msg.recipientName}</p>
+                  <p className="font-mono text-xs text-slate-500">{msg.recipientPhoneE164}</p>
+                  <p className="mt-1 line-clamp-2 text-xs text-slate-600">{msg.renderedBody}</p>
+                </div>
+              ),
+            },
+            {
+              key: 'status',
+              header: 'Status',
+              render: (msg) => <MessageStatusBadge status={msg.status} />,
+            },
+            {
+              key: 'timestamp',
+              header: 'Scheduled / Last Update',
+              render: (msg) => (
+                <div className="text-xs text-slate-600">
+                  <p>
+                    {new Date(msg.sentAt || msg.scheduledForUtc || msg.createdAt).toLocaleString()}
+                  </p>
+                  <p className="font-mono text-[11px] text-slate-400">
+                    {msg.metaMessageId || msg.timezone}
+                  </p>
+                </div>
+              ),
+            },
+            {
+              key: 'history',
+              header: 'Audit Trail',
+              render: (msg) => (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  title={`View permanent history for ${msg.recipientName}`}
+                  onClick={() => setHistoryMsg(msg)}
+                >
+                  <History className="mr-1 h-3.5 w-3.5 text-slate-600" />
+                  History
+                </Button>
+              ),
+            },
+          ]}
+        />
+      )}
+
+      <ListPagination
+        page={page}
+        totalPages={data?.totalPages ?? 1}
+        totalCount={data?.totalCount ?? 0}
+        onPageChange={setPage}
+      />
+      <MessageHistoryModal message={historyMsg} onClose={() => setHistoryMsg(null)} />
     </Card>
   );
 }

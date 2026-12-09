@@ -12,13 +12,13 @@ export function PrivacyPage() {
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-14 sm:px-6 lg:px-8">
-      <Badge tone="info">Policy Placeholder — Finalized in Prompt 10/10</Badge>
+      <Badge tone="info">Privacy &amp; Data Protection</Badge>
       <h1 className="mt-3 text-3xl font-bold tracking-tight text-navy-900 sm:text-4xl">
         Privacy Policy
       </h1>
       <p className="mt-3 text-sm text-slate-500">
-        This placeholder outlines the planned privacy principles of the platform prior to final
-        legal publication in Prompt 10.
+        Core privacy standards governing tenant data isolation, encrypted WhatsApp credentials, and
+        recipient consent records across the WhatsApp Scheduler platform.
       </p>
 
       <div className="mt-8 space-y-5">

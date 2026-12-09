@@ -211,7 +211,21 @@ export const listConsentEventsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
 
+export const listArchivedContactsQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  search: z.string().trim().max(120).optional(),
+});
+
+export const archiveContactBodySchema = z
+  .object({
+    reason: optionalSafeNullableText('Archive reason', 500),
+  })
+  .default({});
+
 export type ListContactsQuery = z.infer<typeof listContactsQuerySchema>;
+export type ListArchivedContactsQuery = z.infer<typeof listArchivedContactsQuerySchema>;
+export type ArchiveContactBody = z.infer<typeof archiveContactBodySchema>;
 export type CreateContactBody = z.infer<typeof createContactBodySchema>;
 export type UpdateContactBody = z.infer<typeof updateContactBodySchema>;
 export type ImportContactsBody = z.infer<typeof importContactsBodySchema>;

@@ -14,9 +14,11 @@ import {
   changePasswordBodySchema,
   requestChangeEmailOtpBodySchema,
   requestChangePasswordOtpBodySchema,
+  requestProfileChangeOtpBodySchema,
   sessionIdParamSchema,
   updateNotificationPreferencesBodySchema,
   updateProfileBodySchema,
+  verifyProfileChangeOtpBodySchema,
 } from '../validators/account.validator';
 
 export function createAccountRouter(deps?: {
@@ -28,7 +30,7 @@ export function createAccountRouter(deps?: {
   const authService = deps?.authService ?? defaultAuthService;
   const controller = createUserDashboardController(userDashboardService);
   const csrfMiddleware = createCsrfMiddleware(authService);
-  const sensitiveAccountLimiter = createApiRateLimiter(20);
+  const sensitiveAccountLimiter = createApiRateLimiter(20, 'otp');
 
   router.use(requireAuth, requireApprovedAccount);
 
@@ -38,6 +40,22 @@ export function createAccountRouter(deps?: {
     csrfMiddleware,
     validateRequest({ body: updateProfileBodySchema }),
     controller.updateProfile,
+  );
+
+  router.post(
+    '/change-profile/request-otp',
+    sensitiveAccountLimiter,
+    csrfMiddleware,
+    validateRequest({ body: requestProfileChangeOtpBodySchema }),
+    controller.requestProfileChangeOtp,
+  );
+
+  router.post(
+    '/change-profile',
+    sensitiveAccountLimiter,
+    csrfMiddleware,
+    validateRequest({ body: verifyProfileChangeOtpBodySchema }),
+    controller.verifyProfileChangeOtp,
   );
 
   router.post(

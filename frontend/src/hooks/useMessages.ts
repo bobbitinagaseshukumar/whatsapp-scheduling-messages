@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClientError } from '../api/client';
 import { messagesService } from '../services/messagesService';
 import type {
@@ -28,6 +28,15 @@ export function useMessagesList(params: {
   return useQuery({
     queryKey: ['messages', 'list', params],
     queryFn: () => messagesService.listMessages(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useMessageDetails(messageId: string | null) {
+  return useQuery({
+    queryKey: ['messages', 'detail', messageId],
+    queryFn: () => messagesService.getMessageDetails(messageId!),
+    enabled: Boolean(messageId) && typeof messagesService.getMessageDetails === 'function',
   });
 }
 
@@ -229,25 +238,68 @@ export function useRetryMessage() {
   });
 }
 
-export function useDeleteDraft() {
+export function useArchiveDraft() {
   const { csrfToken } = useAuth();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (id: string) => messagesService.deleteDraft(id, csrfToken ?? ''),
+    mutationFn: (id: string) => messagesService.archiveDraft(id, csrfToken ?? ''),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ['messages'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['messages'] }),
+        queryClient.invalidateQueries({ queryKey: ['userDashboard'] }),
+      ]);
       showToast({
-        title: 'Draft deleted',
-        description: 'Saved draft removed permanently.',
+        title: 'Record archived',
+        description: 'Moved out of active list while retaining permanent audit history.',
         tone: 'info',
       });
     },
     onError: (err) => {
       showToast({
-        title: 'Could not delete draft',
-        description: err instanceof ApiClientError ? err.message : 'Unable to delete draft.',
+        title: 'Could not archive record',
+        description: err instanceof ApiClientError ? err.message : 'Unable to archive record.',
+        tone: 'error',
+      });
+    },
+  });
+}
+
+export function useArchivedUserMessages(params: {
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}) {
+  return useQuery({
+    queryKey: ['messages', 'archived', params],
+    queryFn: () => messagesService.listArchived(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useRestoreUserMessage() {
+  const { csrfToken } = useAuth();
+  const { showToast } = useToast();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (id: string) => messagesService.restoreArchived(id, csrfToken ?? ''),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['messages'] }),
+        queryClient.invalidateQueries({ queryKey: ['userDashboard'] }),
+      ]);
+      showToast({
+        title: 'Record restored',
+        description: 'Restored cleanly back into your active messages workspace.',
+        tone: 'success',
+      });
+    },
+    onError: (err) => {
+      showToast({
+        title: 'Restore failed',
+        description: err instanceof ApiClientError ? err.message : 'Unable to restore record.',
         tone: 'error',
       });
     },

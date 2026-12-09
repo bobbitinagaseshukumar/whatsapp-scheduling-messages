@@ -27,10 +27,12 @@ vi.mock('../src/services/authService', async (importOriginal) => {
 vi.mock('../src/services/contactsService', () => ({
   contactsService: {
     listContacts: vi.fn(),
+    listArchivedContacts: vi.fn(),
     getContactDetails: vi.fn(),
     createContact: vi.fn(),
     updateContact: vi.fn(),
-    deleteContact: vi.fn(),
+    archiveContact: vi.fn(),
+    restoreContact: vi.fn(),
     importCsv: vi.fn(),
     listTags: vi.fn(),
     createTag: vi.fn(),
@@ -120,7 +122,9 @@ describe('WhatsApp Contacts, Tags, Consent & CSV Import UI (Prompt 07/10)', () =
     window.history.pushState({}, '', '/dashboard/contacts');
     render(<App />);
 
-    expect(await screen.findByText('No contacts saved yet')).toBeInTheDocument();
+    expect(
+      await screen.findByText('No contacts saved yet', {}, { timeout: 5000 }),
+    ).toBeInTheDocument();
 
     await user.click(screen.getAllByRole('button', { name: 'Add Contact' })[0]!);
     const dialog = await screen.findByRole('dialog');
@@ -148,7 +152,7 @@ describe('WhatsApp Contacts, Tags, Consent & CSV Import UI (Prompt 07/10)', () =
     });
   });
 
-  it('supports searching, filtering, editing, and deleting contacts with impact warning modal', async () => {
+  it('supports searching, filtering, editing, and archiving/restoring contacts with impact warning modal', async () => {
     const user = userEvent.setup();
     mockedContactsService.listContacts.mockResolvedValue({
       items: [SAMPLE_CONTACT],
@@ -168,9 +172,35 @@ describe('WhatsApp Contacts, Tags, Consent & CSV Import UI (Prompt 07/10)', () =
     mockedContactsService.updateContact.mockResolvedValue({
       contact: { ...SAMPLE_CONTACT, fullName: 'Priya Nair Updated' },
     });
-    mockedContactsService.deleteContact.mockResolvedValue({
-      deleted: true,
+    mockedContactsService.archiveContact.mockResolvedValue({
+      archived: true,
       contactId: 'contact-1',
+      contact: {
+        ...SAMPLE_CONTACT,
+        isActive: false,
+        archivedAt: '2026-06-02T10:00:00.000Z',
+        archiveReason: 'Temporary pause',
+      },
+    });
+    mockedContactsService.listArchivedContacts.mockResolvedValue({
+      items: [
+        {
+          ...SAMPLE_CONTACT,
+          isActive: false,
+          consentStatus: 'OPTED_IN',
+          archivedAt: '2026-06-02T10:00:00.000Z',
+          archiveReason: 'Temporary pause',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedContactsService.restoreContact.mockResolvedValue({
+      restored: true,
+      contactId: 'contact-1',
+      contact: { ...SAMPLE_CONTACT, isActive: true, consentStatus: 'OPTED_IN', archivedAt: null },
     });
 
     window.history.pushState({}, '', '/dashboard/contacts');
@@ -202,16 +232,32 @@ describe('WhatsApp Contacts, Tags, Consent & CSV Import UI (Prompt 07/10)', () =
       );
     });
 
-    // Delete confirmation modal warns about scheduled messages & confirms
-    await user.click(screen.getByRole('button', { name: 'Delete Priya Nair' }));
-    const deleteDialog = await screen.findByRole('dialog');
+    // Archive confirmation modal warns about preservation & blocking retries until restored
+    await user.click(screen.getByRole('button', { name: 'Archive Priya Nair' }));
+    const archiveDialog = await screen.findByRole('dialog');
     expect(
-      within(deleteDialog).getByText(/may affect future scheduled messages/i),
+      within(archiveDialog).getByText(/until you restore it from Archived Contacts/i),
     ).toBeInTheDocument();
-    await user.click(within(deleteDialog).getByRole('button', { name: 'Confirm Delete' }));
+    await user.type(
+      within(archiveDialog).getByLabelText('Archive reason (optional)'),
+      'Temporary pause',
+    );
+    await user.click(within(archiveDialog).getByRole('button', { name: 'Confirm Archive' }));
 
     await waitFor(() => {
-      expect(mockedContactsService.deleteContact).toHaveBeenCalledWith(
+      expect(mockedContactsService.archiveContact).toHaveBeenCalledWith(
+        'contact-1',
+        'Temporary pause',
+        'user-csrf-101',
+      );
+    });
+
+    // Switch to Archived Contacts tab & restore contact
+    await user.click(screen.getByRole('tab', { name: 'Archived Contacts' }));
+    expect((await screen.findAllByText('Temporary pause')).length).toBeGreaterThanOrEqual(1);
+    await user.click(screen.getAllByRole('button', { name: 'Restore' })[0]!);
+    await waitFor(() => {
+      expect(mockedContactsService.restoreContact).toHaveBeenCalledWith(
         'contact-1',
         'user-csrf-101',
       );

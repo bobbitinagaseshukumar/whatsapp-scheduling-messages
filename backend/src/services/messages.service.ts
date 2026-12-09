@@ -1,4 +1,10 @@
 import crypto from 'node:crypto';
+import { defaultBrevoSender, type BrevoEmailSender } from '../integrations/brevo/brevoClient';
+import {
+  buildScheduledMessageDeliveredEmail,
+  buildScheduledMessageFailedEmail,
+  buildScheduledMessageSentEmail,
+} from '../integrations/brevo/brevoTemplates';
 import { defaultMetaGraphClient, type MetaGraphClient } from '../integrations/meta/metaClient';
 import {
   defaultMessagesRepository,
@@ -11,6 +17,10 @@ import {
   type MessageType,
   type ScheduledMessageRecord,
 } from '../repositories/messages.repository';
+import {
+  defaultUserDashboardRepository,
+  type UserDashboardRepository,
+} from '../repositories/userDashboard.repository';
 import {
   defaultWhatsAppRepository,
   type WhatsAppRepository,
@@ -107,6 +117,38 @@ export interface SafeScheduledMessageDto {
   cancelledAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SafeMessageStatusHistoryDto {
+  id: string;
+  previousStatus: string | null;
+  newStatus: string;
+  changeSource: string;
+  metaMessageId: string | null;
+  failureCode: string | null;
+  failureReason: string | null;
+  previousBody: string | null;
+  newBody: string | null;
+  previousScheduledForUtc: string | null;
+  newScheduledForUtc: string | null;
+  createdAt: string;
+}
+
+export interface SafeMessageDeliveryAttemptDto {
+  id: string;
+  attemptNumber: number;
+  workerId: string;
+  outcome: string;
+  httpStatus: number | null;
+  metaMessageId: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  attemptedAt: string;
+}
+
+export interface SafeScheduledMessageDetailsDto extends SafeScheduledMessageDto {
+  statusHistory: SafeMessageStatusHistoryDto[];
+  deliveryAttempts: SafeMessageDeliveryAttemptDto[];
 }
 
 export interface EligibleRecipientItem {
@@ -217,8 +259,9 @@ function serializeDraft(draft: DraftCampaignRecord): SafeDraftCampaignDto {
 }
 
 function serializeScheduledMessage(msg: ScheduledMessageRecord): SafeScheduledMessageDto {
-  const isScheduled = msg.status === 'SCHEDULED';
+  const isScheduled = msg.status === 'SCHEDULED' && !msg.archivedAt;
   const canRetry =
+    !msg.archivedAt &&
     msg.status === 'FAILED' &&
     msg.metaMessageId === null &&
     msg.retryCount < msg.maxRetries &&
@@ -266,6 +309,19 @@ function evaluateCandidateContact(
 ):
   | { eligible: true; recipient: EligibleRecipientItem }
   | { eligible: false; issue: IneligibleRecipientItem } {
+  if (contact.archivedAt) {
+    return {
+      eligible: false,
+      issue: {
+        contactId: contact.id,
+        fullName: contact.fullName,
+        phoneE164: contact.phoneE164,
+        code: 'CONTACT_INACTIVE',
+        reason: 'Recipient contact is archived. Restore the contact before scheduling or retrying.',
+      },
+    };
+  }
+
   if (!contact.isActive) {
     return {
       eligible: false,
@@ -369,6 +425,11 @@ export class MessagesService {
     private readonly whatsappRepo: WhatsAppRepository = defaultWhatsAppRepository,
     private readonly metaClient: MetaGraphClient = defaultMetaGraphClient,
     private readonly tokenCipher: WhatsAppTokenCipher = defaultWhatsAppTokenCipher,
+    private readonly emailSender: BrevoEmailSender = defaultBrevoSender,
+    private readonly accountRepo: Pick<
+      UserDashboardRepository,
+      'recordEmailDelivery' | 'hasEmailDeliveryByDedupeKey' | 'createInAppNotifications'
+    > = defaultUserDashboardRepository,
   ) {}
 
   async listTemplates(userId: string): Promise<{
@@ -817,11 +878,48 @@ export class MessagesService {
   async getMessageOrDraft(
     userId: string,
     id: string,
-  ): Promise<SafeScheduledMessageDto | SafeDraftCampaignDto> {
-    const scheduled = await this.repo.getScheduledMessageById(userId, id);
-    if (scheduled) return serializeScheduledMessage(scheduled);
+  ): Promise<SafeScheduledMessageDetailsDto | SafeDraftCampaignDto> {
+    const scheduled = await this.repo.getScheduledMessageById(userId, id, true);
+    if (scheduled) {
+      const [historyRows, attemptRows] = await Promise.all([
+        this.repo.listMessageStatusHistory?.(userId, id) ?? Promise.resolve([]),
+        this.repo.listMessageDeliveryAttempts?.(userId, id) ?? Promise.resolve([]),
+      ]);
+      return {
+        ...serializeScheduledMessage(scheduled),
+        statusHistory: historyRows.map((entry) => ({
+          id: entry.id,
+          previousStatus: entry.previousStatus,
+          newStatus: entry.newStatus,
+          changeSource: entry.changeSource,
+          metaMessageId: entry.metaMessageId,
+          failureCode: entry.failureCode,
+          failureReason: entry.failureReason,
+          previousBody: entry.previousBody,
+          newBody: entry.newBody,
+          previousScheduledForUtc: entry.previousScheduledForUtc
+            ? entry.previousScheduledForUtc.toISOString()
+            : null,
+          newScheduledForUtc: entry.newScheduledForUtc
+            ? entry.newScheduledForUtc.toISOString()
+            : null,
+          createdAt: entry.createdAt.toISOString(),
+        })),
+        deliveryAttempts: attemptRows.map((attempt) => ({
+          id: attempt.id,
+          attemptNumber: attempt.attemptNumber,
+          workerId: attempt.workerId,
+          outcome: attempt.outcome,
+          httpStatus: attempt.httpStatus,
+          metaMessageId: attempt.metaMessageId,
+          errorCode: attempt.errorCode,
+          errorMessage: attempt.errorMessage,
+          attemptedAt: attempt.attemptedAt.toISOString(),
+        })),
+      };
+    }
 
-    const draft = await this.repo.getDraftCampaignById(userId, id);
+    const draft = await this.repo.getDraftCampaignById(userId, id, true);
     if (draft && draft.status === 'DRAFT') return serializeDraft(draft);
 
     throw new NotFoundError('Message or draft not found.');
@@ -917,15 +1015,15 @@ export class MessagesService {
     );
   }
 
-  async deleteDraft(
+  async archiveDraft(
     userId: string,
     draftId: string,
     meta: RequestMetadata,
-  ): Promise<{ deleted: true; id: string }> {
-    const deleted = await this.repo.deleteDraftCampaign(userId, draftId, {
+  ): Promise<{ archived: true; id: string }> {
+    const draftArchived = await this.repo.archiveDraftCampaign(userId, draftId, {
       actorUserId: userId,
       targetUserId: userId,
-      action: 'MESSAGE_DRAFT_DELETED',
+      action: 'MESSAGE_DRAFT_ARCHIVED',
       entityType: 'MESSAGE_CAMPAIGN',
       entityId: draftId,
       metadata: {},
@@ -933,10 +1031,78 @@ export class MessagesService {
       userAgent: meta.userAgent,
       requestId: meta.requestId,
     });
-    if (!deleted) {
-      throw new NotFoundError('Draft not found or cannot be deleted once scheduled.');
+    if (draftArchived) {
+      return { archived: true, id: draftId };
     }
-    return { deleted: true, id: draftId };
+
+    const msgArchived =
+      (await this.repo.archiveScheduledMessage?.(userId, draftId, {
+        actorUserId: userId,
+        targetUserId: userId,
+        action: 'SCHEDULED_MESSAGE_ARCHIVED',
+        entityType: 'SCHEDULED_MESSAGE',
+        entityId: draftId,
+        metadata: {},
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        requestId: meta.requestId,
+      })) ?? false;
+    if (msgArchived) {
+      return { archived: true, id: draftId };
+    }
+
+    throw new NotFoundError('Message or draft not found or currently processing.');
+  }
+
+  async restoreMessageOrDraft(
+    userId: string,
+    id: string,
+    meta: RequestMetadata,
+  ): Promise<{ restored: true; id: string }> {
+    const outcome = await this.repo.restoreUserMessageOrDraft?.(userId, id, {
+      actorUserId: userId,
+      targetUserId: userId,
+      action: 'USER_MESSAGE_OR_DRAFT_RESTORED',
+      entityType: 'SCHEDULED_MESSAGE',
+      entityId: id,
+      metadata: {},
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+      requestId: meta.requestId,
+    });
+    if (!outcome || outcome === 'NOT_FOUND') {
+      throw new NotFoundError('Archived message or draft not found.');
+    }
+    if (outcome === 'CONFLICT') {
+      throw new ConflictError('Record is already active and not archived.');
+    }
+    return { restored: true, id };
+  }
+
+  async listArchivedMessages(
+    userId: string,
+    query: { search?: string; page: number; pageSize: number },
+  ): Promise<{
+    messages: SafeScheduledMessageDto[];
+    drafts: SafeDraftCampaignDto[];
+    totalMessagesCount: number;
+    totalDraftsCount: number;
+  }> {
+    if (!this.repo.listArchivedMessagesAndDrafts) {
+      return { messages: [], drafts: [], totalMessagesCount: 0, totalDraftsCount: 0 };
+    }
+    const result = await this.repo.listArchivedMessagesAndDrafts({
+      userId,
+      search: query.search,
+      page: query.page,
+      pageSize: query.pageSize,
+    });
+    return {
+      messages: result.messages.map(serializeScheduledMessage),
+      drafts: result.drafts.map(serializeDraft),
+      totalMessagesCount: result.totalMessagesCount,
+      totalDraftsCount: result.totalDraftsCount,
+    };
   }
 
   async cancelScheduledMessage(
@@ -975,6 +1141,9 @@ export class MessagesService {
     if (!existing) {
       throw new NotFoundError('Message not found.');
     }
+    if (existing.archivedAt) {
+      throw new ConflictError('Archived messages cannot be retried until restored.');
+    }
     if (existing.status !== 'FAILED') {
       throw new ConflictError('Only messages in FAILED status can be retried.');
     }
@@ -991,7 +1160,9 @@ export class MessagesService {
 
     // Independently re-verify active WhatsApp connection, contact consent, and Meta rules before re-queuing
     if (!existing.contactId) {
-      throw new BadRequestError('Associated contact was deleted, so message cannot be retried.');
+      throw new BadRequestError(
+        'Associated contact record is unavailable, so message cannot be retried.',
+      );
     }
     const eligibility = await this.checkEligibility(userId, {
       contactIds: [existing.contactId],
@@ -1115,6 +1286,10 @@ export class MessagesService {
             status: updated.status,
             metaMessageId: null,
             failureReason: reason,
+            failureCode: code,
+            retryCount: updated.retryCount,
+            recipientName: msg.recipientName,
+            recipientPhoneE164: msg.recipientPhoneE164,
           };
         };
 
@@ -1126,6 +1301,7 @@ export class MessagesService {
           maxRetries: msg.maxRetries,
           messageType: msg.messageType,
           recipientPhoneE164: msg.recipientPhoneE164,
+          messageArchivedAt: ctx.messageArchivedAt ?? msg.archivedAt ?? null,
           userAccountStatus: ctx.userAccountStatus,
           userDeletedAt: ctx.userDeletedAt,
           connectionStatus: ctx.connectionStatus,
@@ -1136,6 +1312,7 @@ export class MessagesService {
           keyVersion: ctx.keyVersion,
           contactExists: ctx.contactExists,
           contactIsActive: ctx.contactIsActive,
+          contactArchivedAt: ctx.contactArchivedAt ?? null,
           contactValidationStatus: ctx.contactValidationStatus,
           contactConsentStatus: ctx.contactConsentStatus,
           contactLastInboundAt: ctx.contactLastInboundAt,
@@ -1149,6 +1326,10 @@ export class MessagesService {
             status: msg.status,
             metaMessageId: msg.metaMessageId,
             failureReason: msg.failureReason,
+            failureCode: msg.failureCode,
+            retryCount: msg.retryCount,
+            recipientName: msg.recipientName,
+            recipientPhoneE164: msg.recipientPhoneE164,
           };
         }
 
@@ -1214,6 +1395,10 @@ export class MessagesService {
             status: updated.status,
             metaMessageId: updated.metaMessageId,
             failureReason: null,
+            failureCode: null,
+            retryCount: updated.retryCount,
+            recipientName: msg.recipientName,
+            recipientPhoneE164: msg.recipientPhoneE164,
           };
         } catch (sendError) {
           const appErr = sendError instanceof AppError ? sendError : null;
@@ -1249,6 +1434,10 @@ export class MessagesService {
               status: updated.status,
               metaMessageId: null,
               failureReason: classification.errorMessage,
+              failureCode: classification.errorCode,
+              retryCount: updated.retryCount,
+              recipientName: msg.recipientName,
+              recipientPhoneE164: msg.recipientPhoneE164,
             };
           }
 
@@ -1273,6 +1462,10 @@ export class MessagesService {
             status: updated.status,
             metaMessageId: null,
             failureReason: classification.errorMessage,
+            failureCode: classification.errorCode,
+            retryCount: updated.retryCount,
+            recipientName: msg.recipientName,
+            recipientPhoneE164: msg.recipientPhoneE164,
           };
         }
       },
@@ -1282,7 +1475,157 @@ export class MessagesService {
       throw new NotFoundError('Scheduled message job not found.');
     }
 
-    return executionResult;
+    if (executionResult.outcome === 'SENT' || executionResult.outcome === 'FAILED') {
+      await this.dispatchDeliveryOutcomeNotification({
+        scheduledMessageId: executionResult.scheduledMessageId,
+        outcome: executionResult.outcome,
+        recipientName: executionResult.recipientName,
+        recipientPhoneE164: executionResult.recipientPhoneE164,
+        metaMessageId: executionResult.metaMessageId,
+        failureCode: executionResult.failureCode,
+        failureReason: executionResult.failureReason,
+        dedupeKey:
+          executionResult.outcome === 'SENT'
+            ? `msg-sent:${executionResult.scheduledMessageId}`
+            : `msg-failed-dispatch:${executionResult.scheduledMessageId}:${executionResult.retryCount}`,
+      });
+    }
+
+    return {
+      scheduledMessageId: executionResult.scheduledMessageId,
+      outcome: executionResult.outcome,
+      status: executionResult.status,
+      metaMessageId: executionResult.metaMessageId,
+      failureReason: executionResult.failureReason,
+    };
+  }
+
+  private async dispatchDeliveryOutcomeNotification(params: {
+    scheduledMessageId: string;
+    outcome: 'SENT' | 'DELIVERED' | 'FAILED';
+    recipientName: string;
+    recipientPhoneE164: string;
+    metaMessageId: string | null;
+    failureCode: string | null;
+    failureReason: string | null;
+    dedupeKey: string;
+  }): Promise<void> {
+    try {
+      const ctx = await this.repo.getMessageNotificationContext?.(params.scheduledMessageId);
+      if (!ctx) {
+        return;
+      }
+
+      if (this.accountRepo?.createInAppNotifications) {
+        const category =
+          params.outcome === 'SENT'
+            ? 'MESSAGE_SENT'
+            : params.outcome === 'DELIVERED'
+              ? 'MESSAGE_DELIVERED'
+              : 'MESSAGE_FAILED';
+        const title =
+          params.outcome === 'SENT'
+            ? `WhatsApp message sent to ${params.recipientName}`
+            : params.outcome === 'DELIVERED'
+              ? `WhatsApp message delivered to ${params.recipientName}`
+              : `WhatsApp delivery failed for ${params.recipientName}`;
+        const message =
+          params.outcome === 'SENT'
+            ? `Submitted cleanly to Meta Cloud API (ID: ${params.metaMessageId ?? 'accepted'}).`
+            : params.outcome === 'DELIVERED'
+              ? `Delivery confirmed by Meta webhook (ID: ${params.metaMessageId ?? 'delivered'}).`
+              : `${params.failureCode ?? 'META_FAILED'}: ${params.failureReason ?? 'Delivery failed.'}`;
+
+        await this.accountRepo
+          .createInAppNotifications([
+            {
+              userId: ctx.userId,
+              category,
+              title,
+              message,
+              metadata: {
+                scheduledMessageId: params.scheduledMessageId,
+                recipientPhoneE164: params.recipientPhoneE164,
+                metaMessageId: params.metaMessageId,
+                failureCode: params.failureCode,
+              },
+            },
+          ])
+          .catch(() => undefined);
+      }
+
+      if (!ctx.emailDeliveryNotifications) {
+        return;
+      }
+
+      if (this.accountRepo?.hasEmailDeliveryByDedupeKey) {
+        const alreadyLogged = await this.accountRepo.hasEmailDeliveryByDedupeKey(params.dedupeKey);
+        if (alreadyLogged) {
+          return;
+        }
+      }
+
+      const category =
+        params.outcome === 'SENT'
+          ? 'SCHEDULE_CONFIRMATION'
+          : params.outcome === 'DELIVERED'
+            ? 'MESSAGE_DELIVERED_ALERT'
+            : 'MESSAGE_FAILURE_ALERT';
+      const template =
+        params.outcome === 'SENT'
+          ? buildScheduledMessageSentEmail({
+              fullName: ctx.userFullName,
+              recipientName: params.recipientName,
+              recipientPhoneE164: params.recipientPhoneE164,
+              metaMessageId: params.metaMessageId ?? 'accepted',
+              sentAtIso: new Date().toISOString(),
+            })
+          : params.outcome === 'DELIVERED'
+            ? buildScheduledMessageDeliveredEmail({
+                fullName: ctx.userFullName,
+                recipientName: params.recipientName,
+                recipientPhoneE164: params.recipientPhoneE164,
+                metaMessageId: params.metaMessageId ?? 'delivered',
+                deliveredAtIso: new Date().toISOString(),
+              })
+            : buildScheduledMessageFailedEmail({
+                fullName: ctx.userFullName,
+                recipientName: params.recipientName,
+                recipientPhoneE164: params.recipientPhoneE164,
+                failureCode: params.failureCode ?? 'DELIVERY_FAILED',
+                failureReason:
+                  params.failureReason ?? 'Meta WhatsApp Cloud API reported a delivery failure.',
+              });
+
+      const delivery = await this.emailSender.sendEmail({
+        toEmail: ctx.userEmail,
+        toName: ctx.userFullName,
+        subject: template.subject,
+        htmlContent: template.htmlContent,
+        textContent: template.textContent,
+        category,
+      });
+
+      await this.accountRepo
+        ?.recordEmailDelivery?.({
+          userId: ctx.userId,
+          recipientEmail: ctx.userEmail,
+          category,
+          providerMessageId: delivery.messageId,
+          status: delivery.status,
+          errorMessage: delivery.errorMessage,
+          relatedEntityType: 'SCHEDULED_MESSAGE',
+          relatedEntityId: params.scheduledMessageId,
+          dedupeKey: params.dedupeKey,
+        })
+        .catch(() => undefined);
+    } catch (error) {
+      logger.warn('Post-commit message email notification failed cleanly without affecting job', {
+        scheduledMessageId: params.scheduledMessageId,
+        outcome: params.outcome,
+        error: error instanceof Error ? error.message : 'Unknown email notification error',
+      });
+    }
   }
 
   async processMetaWebhookStatuses(
@@ -1302,9 +1645,101 @@ export class MessagesService {
         failureCode: ev.errorCode ?? null,
         failureReason: ev.errorMessage ?? null,
       });
-      if (updated) updatedCount++;
+      if (updated) {
+        updatedCount++;
+        if (normalizedStatus === 'DELIVERED' && updated.status === 'DELIVERED') {
+          await this.dispatchDeliveryOutcomeNotification({
+            scheduledMessageId: updated.id,
+            outcome: 'DELIVERED',
+            recipientName: updated.recipientName,
+            recipientPhoneE164: updated.recipientPhoneE164,
+            metaMessageId: updated.metaMessageId,
+            failureCode: null,
+            failureReason: null,
+            dedupeKey: `msg-delivered-webhook:${updated.id}`,
+          });
+        } else if (normalizedStatus === 'FAILED' && updated.status === 'FAILED') {
+          await this.dispatchDeliveryOutcomeNotification({
+            scheduledMessageId: updated.id,
+            outcome: 'FAILED',
+            recipientName: updated.recipientName,
+            recipientPhoneE164: updated.recipientPhoneE164,
+            metaMessageId: updated.metaMessageId,
+            failureCode: ev.errorCode ?? updated.failureCode ?? 'META_WEBHOOK_FAILED',
+            failureReason:
+              ev.errorMessage ??
+              updated.failureReason ??
+              'Meta WhatsApp delivery status webhook reported FAILED.',
+            dedupeKey: `msg-failed-webhook:${updated.id}`,
+          });
+        }
+      }
     }
     return { updatedCount };
+  }
+
+  async processMetaWebhookPayload(payload: {
+    statuses: MetaWebhookStatusInput[];
+    inboundMessages: Array<{
+      phoneNumberId: string;
+      fromRaw: string;
+      metaMessageId: string;
+      messageType: string;
+      messageBody: string | null;
+      timestampEpochSec?: string | number;
+    }>;
+  }): Promise<{ updatedCount: number; inboundRecordedCount: number; optOutCount: number }> {
+    const statusResult = await this.processMetaWebhookStatuses(payload.statuses);
+
+    const normalizedInbound: Array<{
+      phoneNumberId: string;
+      fromPhoneE164: string;
+      metaMessageId: string;
+      messageType: string;
+      messageBody: string | null;
+      receivedAt: Date;
+      rawPayloadSanitized: Record<string, unknown>;
+    }> = [];
+
+    for (const msg of payload.inboundMessages) {
+      const candidate = msg.fromRaw.trim().startsWith('+')
+        ? msg.fromRaw.trim()
+        : `+${msg.fromRaw.trim()}`;
+      const normalizedPhone = normalizePhoneToE164(candidate);
+      if (!normalizedPhone.valid) {
+        continue;
+      }
+
+      const tsSec = Number(msg.timestampEpochSec);
+      const receivedAt = Number.isFinite(tsSec) && tsSec > 0 ? new Date(tsSec * 1000) : new Date();
+
+      normalizedInbound.push({
+        phoneNumberId: msg.phoneNumberId,
+        fromPhoneE164: normalizedPhone.e164,
+        metaMessageId: msg.metaMessageId,
+        messageType: msg.messageType,
+        messageBody: msg.messageBody,
+        receivedAt,
+        rawPayloadSanitized: {
+          phoneNumberId: msg.phoneNumberId,
+          fromPhoneE164: normalizedPhone.e164,
+          metaMessageId: msg.metaMessageId,
+          messageType: msg.messageType,
+          receivedAt: receivedAt.toISOString(),
+        },
+      });
+    }
+
+    const inboundResult =
+      normalizedInbound.length > 0 && this.repo.recordInboundWhatsAppMessages
+        ? await this.repo.recordInboundWhatsAppMessages(normalizedInbound)
+        : { recordedCount: 0, optOutCount: 0 };
+
+    return {
+      updatedCount: statusResult.updatedCount,
+      inboundRecordedCount: inboundResult.recordedCount,
+      optOutCount: inboundResult.optOutCount,
+    };
   }
 }
 

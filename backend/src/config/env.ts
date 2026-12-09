@@ -49,6 +49,15 @@ function areValidPreviousKeys(rawValue: string): boolean {
   }
 }
 
+function isLocalDatabaseUrlValue(databaseUrl: string): boolean {
+  try {
+    const host = new URL(databaseUrl).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
 export const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -84,7 +93,7 @@ export const envSchema = z
     DATABASE_URL: optionalNonEmptyString,
     DATABASE_SSL_CA: optionalNonEmptyString,
 
-    // Firebase Authentication (Admin SDK + Optional Identity Toolkit REST check)
+    // Firebase Authentication (Admin SDK + Optional Identity Toolkit & Web Client Config)
     FIREBASE_PROJECT_ID: optionalNonEmptyString,
     FIREBASE_CLIENT_EMAIL: optionalNonEmptyString.refine(
       (value) => !value || z.string().email().safeParse(value).success,
@@ -93,6 +102,10 @@ export const envSchema = z
     FIREBASE_PRIVATE_KEY: optionalNonEmptyString,
     FIREBASE_SERVICE_ACCOUNT_JSON: optionalNonEmptyString,
     FIREBASE_WEB_API_KEY: optionalNonEmptyString,
+    FIREBASE_AUTH_DOMAIN: optionalNonEmptyString,
+    FIREBASE_APP_ID: optionalNonEmptyString,
+    FIREBASE_STORAGE_BUCKET: optionalNonEmptyString,
+    FIREBASE_MESSAGING_SENDER_ID: optionalNonEmptyString,
 
     // Security & Cryptography
     SESSION_SECRET: optionalNonEmptyString,
@@ -123,6 +136,8 @@ export const envSchema = z
     BREVO_API_KEY: optionalNonEmptyString,
     BREVO_SENDER_EMAIL: optionalNonEmptyString,
     BREVO_SENDER_NAME: z.string().trim().min(1).default('WhatsApp Scheduler'),
+    BREVO_WEBHOOK_SECRET: optionalNonEmptyString,
+    BREVO_WEBHOOK_ALLOWED_IPS: optionalNonEmptyString,
     ADMIN_NOTIFICATION_EMAIL: optionalNonEmptyString.refine(
       (value) => !value || z.string().email().safeParse(value).success,
       'ADMIN_NOTIFICATION_EMAIL must be a valid email address when provided',
@@ -170,6 +185,18 @@ export const envSchema = z
           code: z.ZodIssueCode.custom,
           path: ['WHATSAPP_TOKEN_ENCRYPTION_KEY'],
           message: 'WHATSAPP_TOKEN_ENCRYPTION_KEY (32-byte hex/base64) is required in production',
+        });
+      }
+      if (
+        value.DATABASE_URL &&
+        !isLocalDatabaseUrlValue(value.DATABASE_URL) &&
+        !value.DATABASE_SSL_CA
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['DATABASE_SSL_CA'],
+          message:
+            'DATABASE_SSL_CA is required for strict PostgreSQL TLS certificate verification in production',
         });
       }
     }

@@ -193,21 +193,27 @@ export function MessageComposer({
 
   const handleSaveDraft = async () => {
     setFormError(null);
-    await saveDraftMutation.mutateAsync({
-      draftId,
-      title: title.trim() || null,
-      messageType,
-      messageBody: renderedPreviewText.trim() || null,
-      templateId: messageType === 'TEMPLATE' && selectedTemplateId ? selectedTemplateId : null,
-      templateVariables,
-      contactIds: selectedContactIds,
-      tagIds: selectedTagIds,
-      scheduledDate: scheduleMode === 'LATER' ? scheduledDate : null,
-      scheduledTime: scheduleMode === 'LATER' ? scheduledTime : null,
-      timezone,
-    });
-    handleClear();
-    onDraftSavedSuccess();
+    try {
+      await saveDraftMutation.mutateAsync({
+        draftId,
+        title: title.trim() || null,
+        messageType,
+        messageBody: renderedPreviewText.trim() || null,
+        templateId: messageType === 'TEMPLATE' && selectedTemplateId ? selectedTemplateId : null,
+        templateVariables,
+        contactIds: selectedContactIds,
+        tagIds: selectedTagIds,
+        scheduledDate: scheduleMode === 'LATER' ? scheduledDate : null,
+        scheduledTime: scheduleMode === 'LATER' ? scheduledTime : null,
+        timezone,
+      });
+      handleClear();
+      onDraftSavedSuccess();
+    } catch (error) {
+      setFormError(
+        error instanceof Error && error.message ? error.message : 'Unable to save draft right now.',
+      );
+    }
   };
 
   const handleScheduleSubmit = async () => {
@@ -255,23 +261,31 @@ export function MessageComposer({
       }
     }
 
-    await scheduleMutation.mutateAsync({
-      draftId,
-      title: title.trim() || null,
-      messageType,
-      messageBody: renderedPreviewText.trim(),
-      templateId: messageType === 'TEMPLATE' ? selectedTemplateId : null,
-      templateVariables: messageType === 'TEMPLATE' ? templateVariables : [],
-      contactIds: eligibleIds,
-      tagIds: selectedTagIds,
-      scheduleMode,
-      scheduledDate: scheduleMode === 'LATER' ? scheduledDate : undefined,
-      scheduledTime: scheduleMode === 'LATER' ? scheduledTime : undefined,
-      timezone,
-    });
+    try {
+      await scheduleMutation.mutateAsync({
+        draftId,
+        title: title.trim() || null,
+        messageType,
+        messageBody: renderedPreviewText.trim(),
+        templateId: messageType === 'TEMPLATE' ? selectedTemplateId : null,
+        templateVariables: messageType === 'TEMPLATE' ? templateVariables : [],
+        contactIds: eligibleIds,
+        tagIds: selectedTagIds,
+        scheduleMode,
+        scheduledDate: scheduleMode === 'LATER' ? scheduledDate : undefined,
+        scheduledTime: scheduleMode === 'LATER' ? scheduledTime : undefined,
+        timezone,
+      });
 
-    handleClear();
-    onScheduledSuccess();
+      handleClear();
+      onScheduledSuccess();
+    } catch (error) {
+      setFormError(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to schedule message right now.',
+      );
+    }
   };
 
   const connectionReady =

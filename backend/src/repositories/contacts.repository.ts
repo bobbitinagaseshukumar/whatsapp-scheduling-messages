@@ -34,6 +34,10 @@ export interface ContactRecord {
   optOutAt: Date | null;
   optOutReason: string | null;
   isActive: boolean;
+  archivedAt?: Date | null;
+  archivedBy?: string | null;
+  archivedByName?: string | null;
+  archiveReason?: string | null;
   tags: Array<{ id: string; name: string }>;
   createdAt: Date;
   updatedAt: Date;
@@ -156,12 +160,32 @@ export interface ContactsRepository {
   listContacts(
     params: ListContactsParams,
   ): Promise<PaginatedResult<ContactRecord> & { totalPages: number; stats: ContactStatsSummary }>;
+  listArchivedContacts?(params: {
+    userId: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<ContactRecord> & { totalPages: number }>;
   getContactById(userId: string, contactId: string): Promise<ContactRecord | null>;
   getContactsByIds(userId: string, contactIds: string[]): Promise<ContactRecord[]>;
   findExistingPhonesByUser(userId: string, phonesE164: string[]): Promise<Set<string>>;
+  findPhoneConflictsByUser?(
+    userId: string,
+    phonesE164: string[],
+  ): Promise<Map<string, { id: string; archived: boolean }>>;
   createContact(input: CreateContactRepoInput): Promise<ContactRecord>;
   updateContact(input: UpdateContactRepoInput): Promise<ContactRecord | null>;
-  deleteContact(userId: string, contactId: string, auditLog: AuditLogInput): Promise<boolean>;
+  archiveContact(
+    userId: string,
+    contactId: string,
+    reason: string | null,
+    auditLog: AuditLogInput,
+  ): Promise<ContactRecord | null>;
+  restoreContact?(
+    userId: string,
+    contactId: string,
+    auditLog: AuditLogInput,
+  ): Promise<ContactRecord | null>;
   updateContactConsent(input: UpdateConsentRepoInput): Promise<ContactRecord | null>;
   listConsentHistory(userId: string, contactId: string): Promise<ContactConsentEventRecord[]>;
   listUserConsentEvents(params: {
@@ -215,6 +239,10 @@ interface ContactRow {
   opt_out_at: Date | null;
   opt_out_reason: string | null;
   is_active: boolean;
+  archived_at?: Date | null;
+  archived_by?: string | null;
+  archived_by_name?: string | null;
+  archive_reason?: string | null;
   created_at: Date;
   updated_at: Date;
   tags_json?: Array<{ id: string; name: string }> | null;
@@ -277,6 +305,10 @@ function mapContactRow(row: ContactRow): ContactRecord {
     optOutAt: row.opt_out_at,
     optOutReason: row.opt_out_reason,
     isActive: row.is_active,
+    archivedAt: row.archived_at ?? null,
+    archivedBy: row.archived_by ?? null,
+    archivedByName: row.archived_by_name ?? null,
+    archiveReason: row.archive_reason ?? null,
     tags: Array.isArray(row.tags_json) ? row.tags_json : [],
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -366,6 +398,10 @@ const CONTACT_WITH_TAGS_SELECT = `
     c.opt_out_at,
     c.opt_out_reason,
     c.is_active,
+    c.archived_at,
+    c.archived_by,
+    arch_up.full_name AS archived_by_name,
+    c.archive_reason,
     c.created_at,
     c.updated_at,
     COALESCE(
@@ -378,13 +414,14 @@ const CONTACT_WITH_TAGS_SELECT = `
       '[]'::json
     ) AS tags_json
   FROM contacts c
+  LEFT JOIN user_profiles arch_up ON arch_up.user_id = c.archived_by
 `;
 
 export class PgContactsRepository implements ContactsRepository {
   async listContacts(
     params: ListContactsParams,
   ): Promise<PaginatedResult<ContactRecord> & { totalPages: number; stats: ContactStatsSummary }> {
-    const conditions: string[] = ['c.user_id = $1'];
+    const conditions: string[] = ['c.user_id = $1', 'c.archived_at IS NULL', 'c.is_active = TRUE'];
     const values: unknown[] = [params.userId];
     let idx = 2;
 
@@ -441,7 +478,7 @@ export class PgContactsRepository implements ContactsRepository {
             COUNT(*) FILTER (WHERE consent_status = 'OPTED_OUT')::text AS opted_out_contacts,
             COUNT(*) FILTER (WHERE consent_status = 'UNKNOWN')::text AS unknown_consent_contacts
           FROM contacts
-          WHERE user_id = $1
+          WHERE user_id = $1 AND archived_at IS NULL AND is_active = TRUE
           `,
           [params.userId],
         );
@@ -486,12 +523,62 @@ export class PgContactsRepository implements ContactsRepository {
     };
   }
 
+  async listArchivedContacts(params: {
+    userId: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<ContactRecord> & { totalPages: number }> {
+    const conditions: string[] = ['c.user_id = $1', 'c.archived_at IS NOT NULL'];
+    const values: unknown[] = [params.userId];
+    let idx = 2;
+
+    if (params.search && params.search.trim().length > 0) {
+      const pattern = `%${params.search.trim()}%`;
+      conditions.push(
+        `(c.full_name ILIKE $${idx} OR c.phone_e164 ILIKE $${idx} OR COALESCE(c.email::text, '') ILIKE $${idx} OR COALESCE(c.archive_reason, '') ILIKE $${idx})`,
+      );
+      values.push(pattern);
+      idx++;
+    }
+
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
+    const offset = (params.page - 1) * params.pageSize;
+
+    const { countRes, rowsRes } = await withUserTransaction(params.userId, async (client) => {
+      const cRes = await client.query<{ total_count: string }>(
+        `SELECT COUNT(*)::text AS total_count FROM contacts c ${whereClause}`,
+        values,
+      );
+      const rRes = await client.query<ContactRow>(
+        `
+        ${CONTACT_WITH_TAGS_SELECT}
+        ${whereClause}
+        ORDER BY c.archived_at DESC
+        LIMIT $${idx} OFFSET $${idx + 1}
+        `,
+        [...values, params.pageSize, offset],
+      );
+      return { countRes: cRes, rowsRes: rRes };
+    });
+
+    const totalCount = Number(countRes.rows[0]?.total_count ?? 0);
+    const totalPages = Math.max(1, Math.ceil(totalCount / params.pageSize));
+    return {
+      items: rowsRes.rows.map(mapContactRow),
+      totalCount,
+      page: params.page,
+      pageSize: params.pageSize,
+      totalPages,
+    };
+  }
+
   async getContactById(userId: string, contactId: string): Promise<ContactRecord | null> {
     const result = await queryDbAsUser<ContactRow>(
       userId,
       `
       ${CONTACT_WITH_TAGS_SELECT}
-      WHERE c.id = $1 AND c.user_id = $2
+      WHERE c.id = $1 AND c.user_id = $2 AND c.archived_at IS NULL AND c.is_active = TRUE
       LIMIT 1
       `,
       [contactId, userId],
@@ -506,7 +593,7 @@ export class PgContactsRepository implements ContactsRepository {
       userId,
       `
       ${CONTACT_WITH_TAGS_SELECT}
-      WHERE c.user_id = $1 AND c.id = ANY($2::uuid[])
+      WHERE c.user_id = $1 AND c.id = ANY($2::uuid[]) AND c.archived_at IS NULL AND c.is_active = TRUE
       `,
       [userId, contactIds],
     );
@@ -520,11 +607,32 @@ export class PgContactsRepository implements ContactsRepository {
       `
       SELECT phone_e164
       FROM contacts
-      WHERE user_id = $1 AND phone_e164 = ANY($2::text[])
+      WHERE user_id = $1 AND phone_e164 = ANY($2::text[]) AND archived_at IS NULL AND is_active = TRUE
       `,
       [userId, phonesE164],
     );
     return new Set(result.rows.map((r) => r.phone_e164));
+  }
+
+  async findPhoneConflictsByUser(
+    userId: string,
+    phonesE164: string[],
+  ): Promise<Map<string, { id: string; archived: boolean }>> {
+    if (phonesE164.length === 0) return new Map();
+    const result = await queryDbAsUser<{ id: string; phone_e164: string; is_archived: boolean }>(
+      userId,
+      `
+      SELECT id, phone_e164, (archived_at IS NOT NULL OR is_active = FALSE) AS is_archived
+      FROM contacts
+      WHERE user_id = $1 AND phone_e164 = ANY($2::text[])
+      `,
+      [userId, phonesE164],
+    );
+    const map = new Map<string, { id: string; archived: boolean }>();
+    for (const row of result.rows) {
+      map.set(row.phone_e164, { id: row.id, archived: row.is_archived });
+    }
+    return map;
   }
 
   async validateOwnedTagIds(userId: string, tagIds: string[]): Promise<boolean> {
@@ -560,8 +668,8 @@ export class PgContactsRepository implements ContactsRepository {
 
   async createContact(input: CreateContactRepoInput): Promise<ContactRecord> {
     return withUserTransaction(input.userId, async (client) => {
-      const contactId = crypto.randomUUID();
-      await client.query(
+      const generatedId = crypto.randomUUID();
+      const upsertRes = await client.query<{ id: string }>(
         `
         INSERT INTO contacts (
           id,
@@ -574,12 +682,17 @@ export class PgContactsRepository implements ContactsRepository {
           company,
           notes,
           validation_status,
-          consent_status
+          consent_status,
+          is_active,
+          archived_at,
+          archived_by,
+          archive_reason
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'VALID', 'UNKNOWN')
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'VALID', 'UNKNOWN', TRUE, NULL, NULL, NULL)
+        RETURNING id
         `,
         [
-          contactId,
+          generatedId,
           input.userId,
           input.fullName,
           input.countryCode,
@@ -589,6 +702,12 @@ export class PgContactsRepository implements ContactsRepository {
           input.company,
           input.notes,
         ],
+      );
+      const contactId = upsertRes.rows[0]!.id;
+
+      await client.query(
+        `DELETE FROM contact_tag_assignments WHERE contact_id = $1 AND user_id = $2`,
+        [contactId, input.userId],
       );
 
       for (const tagId of Array.from(new Set(input.tagIds))) {
@@ -643,7 +762,7 @@ export class PgContactsRepository implements ContactsRepository {
             notes = $9,
             validation_status = 'VALID',
             validation_error = NULL
-        WHERE id = $1 AND user_id = $2
+        WHERE id = $1 AND user_id = $2 AND archived_at IS NULL
         RETURNING id
         `,
         [
@@ -685,27 +804,62 @@ export class PgContactsRepository implements ContactsRepository {
     });
   }
 
-  async deleteContact(
+  async archiveContact(
+    userId: string,
+    contactId: string,
+    reason: string | null,
+    auditLog: AuditLogInput,
+  ): Promise<ContactRecord | null> {
+    return withUserTransaction(userId, async (client) => {
+      // Soft-archive contact so scheduled_messages & consent audit history are preserved permanently
+      const archived = await client.query<{ id: string }>(
+        `
+        UPDATE contacts
+        SET is_active = FALSE,
+            archived_at = NOW(),
+            archived_by = $2,
+            archive_reason = COALESCE($3, 'Archived from active directory by workspace owner')
+        WHERE id = $1 AND user_id = $2 AND archived_at IS NULL
+        RETURNING id
+        `,
+        [contactId, userId, reason],
+      );
+
+      if ((archived.rowCount ?? 0) === 0) {
+        return null;
+      }
+
+      await insertAuditRow(client, auditLog);
+      return this.fetchContactWithClient(client, userId, contactId);
+    });
+  }
+
+  async restoreContact(
     userId: string,
     contactId: string,
     auditLog: AuditLogInput,
-  ): Promise<boolean> {
+  ): Promise<ContactRecord | null> {
     return withUserTransaction(userId, async (client) => {
-      const deleted = await client.query<{ id: string }>(
+      // Restores contact back to active directory while preserving consent state & audit history
+      const restored = await client.query<{ id: string }>(
         `
-        DELETE FROM contacts
-        WHERE id = $1 AND user_id = $2
+        UPDATE contacts
+        SET is_active = TRUE,
+            archived_at = NULL,
+            archived_by = NULL,
+            archive_reason = NULL
+        WHERE id = $1 AND user_id = $2 AND archived_at IS NOT NULL
         RETURNING id
         `,
         [contactId, userId],
       );
 
-      if ((deleted.rowCount ?? 0) === 0) {
-        return false;
+      if ((restored.rowCount ?? 0) === 0) {
+        return null;
       }
 
       await insertAuditRow(client, auditLog);
-      return true;
+      return this.fetchContactWithClient(client, userId, contactId);
     });
   }
 

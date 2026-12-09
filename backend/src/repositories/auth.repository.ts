@@ -95,6 +95,10 @@ export interface EmailDeliveryLogInput {
   providerMessageId?: string;
   status: 'SENT' | 'FAILED' | 'NOT_CONFIGURED';
   errorMessage?: string;
+  relatedEntityType?: string | null;
+  relatedEntityId?: string | null;
+  attemptCount?: number;
+  dedupeKey?: string | null;
 }
 
 export interface OtpVerificationConsumeOutcome {
@@ -166,6 +170,13 @@ export interface AuthRepository {
     userAgent?: string | null;
   }): Promise<OtpVerificationConsumeOutcome>;
 
+  markEmailVerifiedPendingApproval?(params: {
+    userId: string;
+    firebaseUid?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AuthUserRecord | null>;
+
   createSession(params: {
     id?: string;
     userId: string;
@@ -230,6 +241,27 @@ export interface AuthRepository {
     challengeId: string;
     verifyHash: (expectedHash: string) => boolean;
   }): Promise<OtpVerificationConsumeOutcome>;
+  getEmailVerificationOtpState?(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: EmailVerificationOtpRecord | null; recentCount: number }>;
+  getPasswordResetOtpState?(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: PasswordResetOtpRecord | null; recentCount: number }>;
+  getAdminLoginOtpState?(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: AdminLoginOtpRecord | null; recentCount: number }>;
+  createInAppNotifications?(
+    items: Array<{
+      userId: string;
+      category: string;
+      title: string;
+      message: string;
+      metadata?: Record<string, unknown>;
+    }>,
+  ): Promise<void>;
 }
 
 interface JoinedUserRow {
@@ -295,7 +327,7 @@ export class PgAuthRepository implements AuthRepository {
        FROM users u
        JOIN user_profiles up ON up.user_id = u.id
        LEFT JOIN user_roles ur ON ur.user_id = u.id
-       WHERE u.email = $1 AND u.deleted_at IS NULL
+       WHERE u.email = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
        ORDER BY CASE ur.role
          WHEN 'SUPER_ADMIN' THEN 1
          WHEN 'ADMIN' THEN 2
@@ -317,7 +349,7 @@ export class PgAuthRepository implements AuthRepository {
        FROM users u
        JOIN user_profiles up ON up.user_id = u.id
        LEFT JOIN user_roles ur ON ur.user_id = u.id
-       WHERE u.id = $1 AND u.deleted_at IS NULL
+       WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
        ORDER BY CASE ur.role
          WHEN 'SUPER_ADMIN' THEN 1
          WHEN 'ADMIN' THEN 2
@@ -339,7 +371,7 @@ export class PgAuthRepository implements AuthRepository {
        FROM users u
        JOIN user_profiles up ON up.user_id = u.id
        LEFT JOIN user_roles ur ON ur.user_id = u.id
-       WHERE u.firebase_uid = $1 AND u.deleted_at IS NULL
+       WHERE u.firebase_uid = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
        ORDER BY CASE ur.role
          WHEN 'SUPER_ADMIN' THEN 1
          WHEN 'ADMIN' THEN 2
@@ -365,7 +397,7 @@ export class PgAuthRepository implements AuthRepository {
       }>(
         `SELECT id, firebase_uid, password_hash
          FROM users
-         WHERE id = $1 AND deleted_at IS NULL
+         WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL
          FOR UPDATE`,
         [params.userId],
       );
@@ -383,7 +415,7 @@ export class PgAuthRepository implements AuthRepository {
           `UPDATE users
            SET firebase_uid = $2,
                auth_provider = $3
-           WHERE id = $1 AND deleted_at IS NULL`,
+           WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL`,
           [params.userId, params.firebaseUid, targetProvider],
         );
         return 'LINKED';
@@ -790,7 +822,7 @@ export class PgAuthRepository implements AuthRepository {
          SET email_verified = TRUE,
              email_verified_at = NOW(),
              account_status = 'PENDING_APPROVAL'
-         WHERE id = $1 AND deleted_at IS NULL
+         WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL
          RETURNING id, email, password_hash, firebase_uid, auth_provider, account_status,
                    email_verified, email_verified_at, last_login_at, deleted_at, created_at`,
         [params.userId],
@@ -838,6 +870,98 @@ export class PgAuthRepository implements AuthRepository {
           createdAt: userRow.created_at,
         },
       };
+    });
+  }
+
+  async markEmailVerifiedPendingApproval(params: {
+    userId: string;
+    firebaseUid?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<AuthUserRecord | null> {
+    return withTransaction(async (client) => {
+      const lockRes = await client.query<{ id: string; account_status: AccountStatus }>(
+        `SELECT id, account_status
+         FROM users
+         WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL
+         FOR UPDATE`,
+        [params.userId],
+      );
+      if (!lockRes.rows[0]) {
+        return null;
+      }
+
+      await client.query(
+        `UPDATE email_verifications
+         SET invalidated_at = NOW()
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+        [params.userId],
+      );
+
+      await client.query(
+        `UPDATE users
+         SET email_verified = TRUE,
+             email_verified_at = COALESCE(email_verified_at, NOW()),
+             account_status = CASE
+               WHEN account_status = 'EMAIL_VERIFICATION_PENDING' THEN 'PENDING_APPROVAL'::account_status_enum
+               ELSE account_status
+             END,
+             firebase_uid = CASE
+               WHEN account_status = 'EMAIL_VERIFICATION_PENDING' AND email_verified = FALSE AND $2 IS NOT NULL THEN $2
+               ELSE COALESCE(firebase_uid, $2)
+             END,
+             auth_provider = CASE
+               WHEN password_hash IS NOT NULL AND ($2 IS NOT NULL OR firebase_uid IS NOT NULL) THEN 'HYBRID'
+               WHEN $2 IS NOT NULL OR firebase_uid IS NOT NULL THEN 'FIREBASE'
+               ELSE auth_provider
+             END
+         WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL`,
+        [params.userId, params.firebaseUid ?? null],
+      );
+
+      const existingApproval = await client.query<{ id: string }>(
+        `SELECT id FROM approval_requests WHERE user_id = $1 AND archived_at IS NULL LIMIT 1`,
+        [params.userId],
+      );
+      if (!existingApproval.rows[0]) {
+        await client.query(
+          `INSERT INTO approval_requests (user_id, status)
+           VALUES ($1, 'PENDING')`,
+          [params.userId],
+        );
+      }
+
+      await insertAuditLogWithClient(client, {
+        actorUserId: params.userId,
+        targetUserId: params.userId,
+        action: 'EMAIL_VERIFIED_AWAITING_APPROVAL',
+        entityType: 'users',
+        entityId: params.userId,
+        metadata: { newStatus: 'PENDING_APPROVAL', verifiedVia: 'google_oauth' },
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      });
+
+      const joinedRes = await client.query<JoinedUserRow>(
+        `SELECT u.id, u.email, u.password_hash, u.firebase_uid, u.auth_provider, up.full_name,
+                COALESCE(ur.role, 'USER'::user_role_enum) AS role,
+                u.account_status, u.email_verified, u.email_verified_at,
+                u.last_login_at, u.deleted_at, u.created_at
+         FROM users u
+         JOIN user_profiles up ON up.user_id = u.id
+         LEFT JOIN user_roles ur ON ur.user_id = u.id
+         WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
+         ORDER BY CASE ur.role
+           WHEN 'SUPER_ADMIN' THEN 1
+           WHEN 'ADMIN' THEN 2
+           WHEN 'SUPPORT' THEN 3
+           ELSE 4
+         END
+         LIMIT 1`,
+        [params.userId],
+      );
+
+      return joinedRes.rows[0] ? mapUserRow(joinedRes.rows[0]) : null;
     });
   }
 
@@ -923,7 +1047,7 @@ export class PgAuthRepository implements AuthRepository {
          AND s.revoked_at IS NULL
          AND s.expires_at > NOW()
          AND s.idle_expires_at > NOW()
-         AND u.deleted_at IS NULL
+         AND u.archived_at IS NULL AND u.deleted_at IS NULL
        ORDER BY CASE ur.role
          WHEN 'SUPER_ADMIN' THEN 1
          WHEN 'ADMIN' THEN 2
@@ -1133,7 +1257,7 @@ export class PgAuthRepository implements AuthRepository {
          FROM users u
          JOIN user_profiles up ON up.user_id = u.id
          LEFT JOIN user_roles ur ON ur.user_id = u.id
-         WHERE u.id = $1 AND u.deleted_at IS NULL
+         WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
          ORDER BY CASE ur.role
            WHEN 'SUPER_ADMIN' THEN 1
            WHEN 'ADMIN' THEN 2
@@ -1160,8 +1284,11 @@ export class PgAuthRepository implements AuthRepository {
         `UPDATE users
          SET password_hash = COALESCE($2, password_hash),
              firebase_uid = COALESCE($3, firebase_uid),
-             auth_provider = COALESCE($4, auth_provider)
-         WHERE id = $1 AND deleted_at IS NULL`,
+             auth_provider = CASE
+               WHEN $2 IS NOT NULL AND COALESCE($4, auth_provider) = 'FIREBASE' THEN 'HYBRID'
+               ELSE COALESCE($4, auth_provider)
+             END
+         WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL`,
         [
           params.userId,
           params.newPasswordHash,
@@ -1199,7 +1326,7 @@ export class PgAuthRepository implements AuthRepository {
          FROM users u
          JOIN user_profiles up ON up.user_id = u.id
          LEFT JOIN user_roles ur ON ur.user_id = u.id
-         WHERE u.id = $1 AND u.deleted_at IS NULL
+         WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
          ORDER BY CASE ur.role
            WHEN 'SUPER_ADMIN' THEN 1
            WHEN 'ADMIN' THEN 2
@@ -1220,8 +1347,10 @@ export class PgAuthRepository implements AuthRepository {
   async recordEmailDelivery(input: EmailDeliveryLogInput): Promise<void> {
     await queryDb(
       `INSERT INTO email_delivery_logs (
-         user_id, recipient_email, category, provider_message_id, status, error_message
-       ) VALUES ($1, $2, $3, $4, $5, $6)`,
+         user_id, recipient_email, category, provider_message_id, status, error_message,
+         related_entity_type, related_entity_id, attempt_count, dedupe_key
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`,
       [
         input.userId,
         input.recipientEmail,
@@ -1229,6 +1358,10 @@ export class PgAuthRepository implements AuthRepository {
         input.providerMessageId ?? null,
         input.status,
         input.errorMessage ?? null,
+        input.relatedEntityType ?? null,
+        input.relatedEntityId ?? null,
+        input.attemptCount ?? 1,
+        input.dedupeKey ?? null,
       ],
     );
   }
@@ -1260,7 +1393,7 @@ export class PgAuthRepository implements AuthRepository {
        FROM users u
        JOIN user_profiles up ON up.user_id = u.id
        JOIN user_roles ur ON ur.user_id = u.id
-       WHERE u.deleted_at IS NULL
+       WHERE u.archived_at IS NULL AND u.deleted_at IS NULL
          AND u.account_status = 'APPROVED'
          AND u.email_verified = TRUE
          AND ur.role IN ('ADMIN', 'SUPER_ADMIN')`,
@@ -1417,6 +1550,196 @@ export class PgAuthRepository implements AuthRepository {
       ]);
 
       return { status: 'VERIFIED' };
+    });
+  }
+
+  async getEmailVerificationOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: EmailVerificationOtpRecord | null; recentCount: number }> {
+    const result = await queryDb<{
+      id: string | null;
+      user_id: string | null;
+      email: string | null;
+      otp_hash: string | null;
+      attempts: number | null;
+      max_attempts: number | null;
+      expires_at: Date | null;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date | null;
+      recent_count: number;
+    }>(
+      `WITH latest AS (
+         SELECT id, user_id, email, otp_hash, attempts, max_attempts,
+                expires_at, consumed_at, invalidated_at, created_at
+         FROM email_verifications
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ),
+       recent AS (
+         SELECT COUNT(*)::int AS recent_count
+         FROM email_verifications
+         WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL
+       )
+       SELECT l.id, l.user_id, l.email, l.otp_hash, l.attempts, l.max_attempts,
+              l.expires_at, l.consumed_at, l.invalidated_at, l.created_at, r.recent_count
+       FROM recent r
+       LEFT JOIN latest l ON TRUE`,
+      [userId, since],
+    );
+    const row = result.rows[0];
+    return {
+      latest:
+        row?.id && row.user_id && row.email && row.otp_hash && row.expires_at && row.created_at
+          ? {
+              id: row.id,
+              userId: row.user_id,
+              email: row.email,
+              otpHash: row.otp_hash,
+              attempts: row.attempts ?? 0,
+              maxAttempts: row.max_attempts ?? 5,
+              expiresAt: row.expires_at,
+              consumedAt: row.consumed_at,
+              invalidatedAt: row.invalidated_at,
+              createdAt: row.created_at,
+            }
+          : null,
+      recentCount: Number(row?.recent_count ?? 0),
+    };
+  }
+
+  async getPasswordResetOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: PasswordResetOtpRecord | null; recentCount: number }> {
+    const result = await queryDb<{
+      id: string | null;
+      user_id: string | null;
+      otp_hash: string | null;
+      attempts: number | null;
+      max_attempts: number | null;
+      expires_at: Date | null;
+      used_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date | null;
+      recent_count: number;
+    }>(
+      `WITH latest AS (
+         SELECT id, user_id, otp_hash, attempts, max_attempts, expires_at, used_at, invalidated_at, created_at
+         FROM password_reset_tokens
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ),
+       recent AS (
+         SELECT COUNT(*)::int AS recent_count
+         FROM password_reset_tokens
+         WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL
+       )
+       SELECT l.id, l.user_id, l.otp_hash, l.attempts, l.max_attempts, l.expires_at, l.used_at, l.invalidated_at, l.created_at, r.recent_count
+       FROM recent r
+       LEFT JOIN latest l ON TRUE`,
+      [userId, since],
+    );
+    const row = result.rows[0];
+    return {
+      latest:
+        row?.id && row.user_id && row.otp_hash && row.expires_at && row.created_at
+          ? {
+              id: row.id,
+              userId: row.user_id,
+              otpHash: row.otp_hash,
+              attempts: row.attempts ?? 0,
+              maxAttempts: row.max_attempts ?? 5,
+              expiresAt: row.expires_at,
+              usedAt: row.used_at,
+              invalidatedAt: row.invalidated_at,
+              createdAt: row.created_at,
+            }
+          : null,
+      recentCount: Number(row?.recent_count ?? 0),
+    };
+  }
+
+  async getAdminLoginOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: AdminLoginOtpRecord | null; recentCount: number }> {
+    const result = await queryDb<{
+      id: string | null;
+      user_id: string | null;
+      otp_hash: string | null;
+      attempts: number | null;
+      max_attempts: number | null;
+      expires_at: Date | null;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date | null;
+      recent_count: number;
+    }>(
+      `WITH latest AS (
+         SELECT id, user_id, otp_hash, attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
+         FROM admin_login_otps
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ),
+       recent AS (
+         SELECT COUNT(*)::int AS recent_count
+         FROM admin_login_otps
+         WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL
+       )
+       SELECT l.id, l.user_id, l.otp_hash, l.attempts, l.max_attempts, l.expires_at, l.consumed_at, l.invalidated_at, l.created_at, r.recent_count
+       FROM recent r
+       LEFT JOIN latest l ON TRUE`,
+      [userId, since],
+    );
+    const row = result.rows[0];
+    return {
+      latest:
+        row?.id && row.user_id && row.otp_hash && row.expires_at && row.created_at
+          ? {
+              id: row.id,
+              userId: row.user_id,
+              otpHash: row.otp_hash,
+              attempts: row.attempts ?? 0,
+              maxAttempts: row.max_attempts ?? 5,
+              expiresAt: row.expires_at,
+              consumedAt: row.consumed_at,
+              invalidatedAt: row.invalidated_at,
+              createdAt: row.created_at,
+            }
+          : null,
+      recentCount: Number(row?.recent_count ?? 0),
+    };
+  }
+
+  async createInAppNotifications(
+    items: Array<{
+      userId: string;
+      category: string;
+      title: string;
+      message: string;
+      metadata?: Record<string, unknown>;
+    }>,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    await withTransaction(async (client) => {
+      for (const item of items) {
+        await client.query(
+          `INSERT INTO in_app_notifications (user_id, category, title, message, metadata)
+           VALUES ($1, $2, $3, $4, $5::jsonb)`,
+          [
+            item.userId,
+            item.category,
+            item.title,
+            item.message,
+            JSON.stringify(item.metadata ?? {}),
+          ],
+        );
+      }
     });
   }
 }

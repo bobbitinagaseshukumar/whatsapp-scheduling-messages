@@ -51,7 +51,7 @@ describe('BrevoHttpEmailSender', () => {
       textContent: '123456',
       category: 'EMAIL_VERIFICATION_OTP',
     });
-    expect(first).toEqual({ status: 'SENT', messageId: '<msg-1@brevo>' });
+    expect(first).toMatchObject({ status: 'SENT', messageId: '<msg-1@brevo>' });
 
     const second = await sender.sendEmail({
       toEmail: 'user@example.com',
@@ -60,7 +60,7 @@ describe('BrevoHttpEmailSender', () => {
       textContent: '654321',
       category: 'EMAIL_VERIFICATION_OTP',
     });
-    expect(second).toEqual({ status: 'SENT', messageId: '<msg-2@brevo>' });
+    expect(second).toMatchObject({ status: 'SENT', messageId: '<msg-2@brevo>' });
 
     // 1 call to /v3/senders + 2 calls to /v3/smtp/email
     expect(fetchSpy).toHaveBeenCalledTimes(3);

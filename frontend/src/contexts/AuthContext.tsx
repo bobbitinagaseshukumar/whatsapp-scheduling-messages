@@ -38,6 +38,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    void firebaseClient.ensureInitialized?.();
     void refreshSession();
   }, [refreshSession]);
 
@@ -55,6 +56,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     try {
       await authService.logout(csrfToken ?? undefined);
+    } catch {
+      // Clear local session state and Firebase SDK even if backend session/CSRF already expired
     } finally {
       await firebaseClient.signOut();
       if (mountedRef.current) {

@@ -242,7 +242,16 @@ export class AuthService {
       return { user: null, linkedLegacy: false };
     }
 
-    if (byEmail.firebaseUid && byEmail.firebaseUid !== decoded.uid) {
+    const canReclaimUnverifiedAccount =
+      !byEmail.emailVerified &&
+      byEmail.accountStatus === ACCOUNT_STATUSES.EMAIL_VERIFICATION_PENDING &&
+      decoded.emailVerified;
+
+    if (
+      byEmail.firebaseUid &&
+      byEmail.firebaseUid !== decoded.uid &&
+      !canReclaimUnverifiedAccount
+    ) {
       await this.repository.recordAuditLog({
         actorUserId: byEmail.id,
         targetUserId: byEmail.id,
@@ -627,14 +636,17 @@ export class AuthService {
       fullName: outcome.user.fullName,
     });
 
-    const delivery = await this.emailSender.sendEmail({
-      toEmail: outcome.user.email,
-      toName: outcome.user.fullName,
-      subject: template.subject,
-      htmlContent: template.htmlContent,
-      textContent: template.textContent,
-      category: 'EMAIL_VERIFIED_CONFIRMATION',
-    });
+    const [delivery] = await Promise.all([
+      this.emailSender.sendEmail({
+        toEmail: outcome.user.email,
+        toName: outcome.user.fullName,
+        subject: template.subject,
+        htmlContent: template.htmlContent,
+        textContent: template.textContent,
+        category: 'EMAIL_VERIFIED_CONFIRMATION',
+      }),
+      this.notifyAdminsOfPendingApproval(outcome.user, 'EMAIL_OTP'),
+    ]);
 
     await this.repository.recordEmailDelivery({
       userId: outcome.user.id,
@@ -644,8 +656,6 @@ export class AuthService {
       status: delivery.status,
       errorMessage: delivery.errorMessage,
     });
-
-    await this.notifyAdminsOfPendingApproval(outcome.user, 'EMAIL_OTP');
 
     return {
       accountStatus: outcome.user.accountStatus,
@@ -675,7 +685,15 @@ export class AuthService {
       );
     }
 
-    const latest = await this.repository.getLatestEmailVerification(user.id);
+    const oneHourAgo = new Date(Date.now() - 3600_000);
+    const otpState = this.repository.getEmailVerificationOtpState
+      ? await this.repository.getEmailVerificationOtpState(user.id, oneHourAgo)
+      : {
+          latest: await this.repository.getLatestEmailVerification(user.id),
+          recentCount: await this.repository.countRecentEmailVerifications(user.id, oneHourAgo),
+        };
+
+    const latest = otpState.latest;
     if (latest && !latest.invalidatedAt && !latest.consumedAt) {
       const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
       if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
@@ -687,9 +705,7 @@ export class AuthService {
       }
     }
 
-    const oneHourAgo = new Date(Date.now() - 3600_000);
-    const recentCount = await this.repository.countRecentEmailVerifications(user.id, oneHourAgo);
-    if (recentCount >= 5) {
+    if (otpState.recentCount >= 5) {
       throw new TooManyRequestsError(
         'Too many verification code requests. Please try again later.',
         3600,
@@ -775,21 +791,28 @@ export class AuthService {
       }
 
       user = await this.repository.findActiveUserByEmail(input.email);
-      const hashToCheck = user?.passwordHash ?? (await getDummyPasswordHash());
-      const localPasswordMatches = await verifyPassword(hashToCheck, input.password);
 
       let passwordMatches = false;
-      if (user) {
+      if (
+        user?.firebaseUid &&
+        this.firebaseAuth.isConfigured() &&
+        this.firebaseAuth.hasPasswordVerificationSupport()
+      ) {
+        passwordMatches = await this.firebaseAuth.verifyPasswordWithRestApi(
+          user.email,
+          input.password,
+        );
+      } else if (user && !user.passwordHash && env.NODE_ENV === 'production') {
         if (
-          user.firebaseUid &&
-          this.firebaseAuth.isConfigured() &&
-          this.firebaseAuth.hasPasswordVerificationSupport()
+          !this.firebaseAuth.isConfigured() ||
+          !this.firebaseAuth.hasPasswordVerificationSupport()
         ) {
-          passwordMatches = await this.firebaseAuth.verifyPasswordWithRestApi(
-            user.email,
-            input.password,
-          );
-        } else if (user.passwordHash) {
+          throw new IntegrationNotConfiguredError('Firebase Authentication Web API key');
+        }
+      } else {
+        const hashToCheck = user?.passwordHash ?? (await getDummyPasswordHash());
+        const localPasswordMatches = await verifyPassword(hashToCheck, input.password);
+        if (user?.passwordHash) {
           passwordMatches = localPasswordMatches;
         }
       }
@@ -814,13 +837,14 @@ export class AuthService {
       throw new ForbiddenError('Administrator privileges are required to access this portal.');
     }
 
+    this.assertUserCanAuthenticate(user);
+
     if (!input.firebaseIdToken && input.password) {
       const jitResult = await this.ensureFirebaseAccountForLegacyUser(user, input.password, meta);
       user = jitResult.user;
       migratedToFirebase = migratedToFirebase || jitResult.migrated;
     }
 
-    this.assertUserCanAuthenticate(user);
     const authMethod = input.firebaseIdToken ? 'firebase' : 'password';
 
     if (isAdminRole(user.role)) {
@@ -1000,7 +1024,15 @@ export class AuthService {
     }
 
     if (params.enforceCooldown) {
-      const latest = await this.repository.getLatestAdminLoginOtp(user.id);
+      const oneHourAgo = new Date(Date.now() - 3600_000);
+      const otpState = this.repository.getAdminLoginOtpState
+        ? await this.repository.getAdminLoginOtpState(user.id, oneHourAgo)
+        : {
+            latest: await this.repository.getLatestAdminLoginOtp(user.id),
+            recentCount: await this.repository.countRecentAdminLoginOtps(user.id, oneHourAgo),
+          };
+
+      const latest = otpState.latest;
       if (latest) {
         const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
         if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
@@ -1010,9 +1042,7 @@ export class AuthService {
         }
       }
 
-      const oneHourAgo = new Date(Date.now() - 3600_000);
-      const recentCount = await this.repository.countRecentAdminLoginOtps(user.id, oneHourAgo);
-      if (recentCount >= 10) {
+      if (otpState.recentCount >= 10) {
         throw new TooManyRequestsError(
           'Hourly administrator verification code limit reached. Please try again later.',
         );
@@ -1143,6 +1173,28 @@ export class AuthService {
         approvalsUrl,
       });
 
+      const adminUserIds = Array.from(recipientsByEmail.values())
+        .map((r) => r.userId)
+        .filter((id): id is string => Boolean(id));
+
+      if (adminUserIds.length > 0 && this.repository.createInAppNotifications) {
+        await this.repository
+          .createInAppNotifications(
+            adminUserIds.map((adminId) => ({
+              userId: adminId,
+              category: 'NEW_APPROVAL_REQUEST',
+              title: `New registration approval needed: ${applicant.fullName}`,
+              message: `${applicant.email} verified via ${verificationMethod} and is awaiting administrator review.`,
+              metadata: {
+                applicantUserId: applicant.id,
+                applicantEmail: applicant.email,
+                signupMethod: verificationMethod,
+              },
+            })),
+          )
+          .catch(() => undefined);
+      }
+
       await Promise.allSettled(
         Array.from(recipientsByEmail.values()).map(async (recipient) => {
           const delivery = await this.emailSender.sendEmail({
@@ -1162,6 +1214,9 @@ export class AuthService {
               providerMessageId: delivery.messageId,
               status: delivery.status,
               errorMessage: delivery.errorMessage,
+              relatedEntityType: 'USER',
+              relatedEntityId: applicant.id,
+              dedupeKey: `new-approval:${applicant.id}:${recipient.email.toLowerCase()}`,
             })
             .catch(() => undefined);
         }),
@@ -1268,6 +1323,55 @@ export class AuthService {
         throw new ForbiddenError('Administrator privileges are required to access this portal.');
       }
 
+      if (
+        (!resolved.user.emailVerified ||
+          resolved.user.accountStatus === ACCOUNT_STATUSES.EMAIL_VERIFICATION_PENDING) &&
+        this.repository.markEmailVerifiedPendingApproval
+      ) {
+        const transitioned = await this.repository.markEmailVerifiedPendingApproval({
+          userId: resolved.user.id,
+          firebaseUid: decoded.uid,
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        });
+        if (transitioned) {
+          const template = buildEmailVerifiedPendingApprovalEmail({
+            fullName: transitioned.fullName,
+          });
+          const [delivery] = await Promise.all([
+            this.emailSender.sendEmail({
+              toEmail: transitioned.email,
+              toName: transitioned.fullName,
+              subject: template.subject,
+              htmlContent: template.htmlContent,
+              textContent: template.textContent,
+              category: 'ACCOUNT_PENDING_APPROVAL',
+            }),
+            this.notifyAdminsOfPendingApproval(transitioned, 'GOOGLE'),
+          ]);
+
+          await this.repository.recordEmailDelivery({
+            userId: transitioned.id,
+            recipientEmail: transitioned.email,
+            category: 'ACCOUNT_PENDING_APPROVAL',
+            providerMessageId: delivery.messageId,
+            status: delivery.status,
+            errorMessage: delivery.errorMessage,
+          });
+
+          return {
+            authenticated: false,
+            pendingApproval: true,
+            accountStatus: transitioned.accountStatus,
+            emailMasked: maskEmail(transitioned.email),
+            emailNotificationSent: delivery.status === 'SENT',
+            statusContextToken: signAuthContextToken(transitioned.id),
+            message:
+              'Your email is verified via Google and your account is now waiting for administrator approval.',
+          };
+        }
+      }
+
       this.assertUserCanAuthenticate(resolved.user);
 
       if (isAdminRole(resolved.user.role)) {
@@ -1331,14 +1435,17 @@ export class AuthService {
     const template = buildEmailVerifiedPendingApprovalEmail({
       fullName: createdUser.fullName,
     });
-    const delivery = await this.emailSender.sendEmail({
-      toEmail: createdUser.email,
-      toName: createdUser.fullName,
-      subject: template.subject,
-      htmlContent: template.htmlContent,
-      textContent: template.textContent,
-      category: 'ACCOUNT_PENDING_APPROVAL',
-    });
+    const [delivery] = await Promise.all([
+      this.emailSender.sendEmail({
+        toEmail: createdUser.email,
+        toName: createdUser.fullName,
+        subject: template.subject,
+        htmlContent: template.htmlContent,
+        textContent: template.textContent,
+        category: 'ACCOUNT_PENDING_APPROVAL',
+      }),
+      this.notifyAdminsOfPendingApproval(createdUser, 'GOOGLE'),
+    ]);
 
     await this.repository.recordEmailDelivery({
       userId: createdUser.id,
@@ -1348,8 +1455,6 @@ export class AuthService {
       status: delivery.status,
       errorMessage: delivery.errorMessage,
     });
-
-    await this.notifyAdminsOfPendingApproval(createdUser, 'GOOGLE');
 
     return {
       authenticated: false,
@@ -1377,6 +1482,13 @@ export class AuthService {
     const { user } = await this.resolveOrLinkUserFromDecodedToken(decoded, meta);
     if (!user) {
       return null;
+    }
+
+    if (
+      user.accountStatus === ACCOUNT_STATUSES.SUSPENDED ||
+      user.accountStatus === ACCOUNT_STATUSES.REJECTED
+    ) {
+      this.assertUserCanAuthenticate(user);
     }
 
     return {
@@ -1515,7 +1627,15 @@ export class AuthService {
       return { message: genericMessage, emailAttempted: false };
     }
 
-    const latest = await this.repository.getLatestPasswordResetOtp(user.id);
+    const oneHourAgo = new Date(Date.now() - 3600_000);
+    const resetOtpState = this.repository.getPasswordResetOtpState
+      ? await this.repository.getPasswordResetOtpState(user.id, oneHourAgo)
+      : {
+          latest: await this.repository.getLatestPasswordResetOtp(user.id),
+          recentCount: await this.repository.countRecentPasswordResetOtps(user.id, oneHourAgo),
+        };
+
+    const latest = resetOtpState.latest;
     if (latest && !latest.invalidatedAt && !latest.usedAt) {
       const elapsedSeconds = Math.floor((Date.now() - latest.createdAt.getTime()) / 1000);
       if (elapsedSeconds < env.OTP_RESEND_COOLDOWN_SECONDS) {
@@ -1523,9 +1643,7 @@ export class AuthService {
       }
     }
 
-    const oneHourAgo = new Date(Date.now() - 3600_000);
-    const recentCount = await this.repository.countRecentPasswordResetOtps(user.id, oneHourAgo);
-    if (recentCount >= 5) {
+    if (resetOtpState.recentCount >= 5) {
       return { message: genericMessage, emailAttempted: false };
     }
 

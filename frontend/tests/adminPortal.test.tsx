@@ -34,23 +34,31 @@ vi.mock('../src/services/adminService', () => ({
     getDashboardStats: vi.fn(),
     getRecentActivity: vi.fn(),
     listApprovals: vi.fn(),
+    listArchivedApprovals: vi.fn(),
     approveRequest: vi.fn(),
     rejectRequest: vi.fn(),
-    deleteApproval: vi.fn(),
-    purgeApprovals: vi.fn(),
+    archiveApproval: vi.fn(),
+    bulkArchiveApprovals: vi.fn(),
+    restoreApproval: vi.fn(),
     listUsers: vi.fn(),
+    listArchivedUsers: vi.fn(),
     getUserDetails: vi.fn(),
     suspendUser: vi.fn(),
     reactivateUser: vi.fn(),
-    deleteUser: vi.fn(),
+    archiveUser: vi.fn(),
+    restoreUser: vi.fn(),
     listAuditLogs: vi.fn(),
     getAuditLoggingSetting: vi.fn(),
     setAuditLoggingEnabled: vi.fn(),
-    deleteAuditLog: vi.fn(),
-    purgeAuditLogs: vi.fn(),
     listMessages: vi.fn(),
-    deleteMessage: vi.fn(),
-    purgeMessages: vi.fn(),
+    listArchivedMessages: vi.fn(),
+    archiveMessage: vi.fn(),
+    bulkArchiveMessages: vi.fn(),
+    restoreMessage: vi.fn(),
+    listArchivedContacts: vi.fn(),
+    archiveContact: vi.fn(),
+    restoreContact: vi.fn(),
+    listNotifications: vi.fn(),
   },
 }));
 
@@ -101,6 +109,29 @@ function mockAuthenticatedAdmin() {
       emailVerified: true,
     },
     csrfToken: 'admin-csrf-1',
+  });
+  mockedDashboardService.getProfile.mockResolvedValue({
+    userId: 'admin-1',
+    email: 'admin@platform.test',
+    emailVerified: true,
+    emailVerifiedAt: '2026-01-01T10:00:00.000Z',
+    role: 'ADMIN',
+    accountStatus: 'APPROVED',
+    fullName: 'Chief Admin',
+    displayName: null,
+    countryCode: null,
+    phoneNumber: null,
+    phoneE164: null,
+    phoneVerified: false,
+    phoneVerifiedAt: null,
+    timezone: 'UTC',
+    hasPassword: true,
+    lastLoginAt: '2026-01-02T12:00:00.000Z',
+    createdAt: '2026-01-01T09:00:00.000Z',
+    updatedAt: '2026-01-01T09:00:00.000Z',
+  });
+  mockedDashboardService.listSessions.mockResolvedValue({
+    sessions: [],
   });
 }
 
@@ -531,11 +562,11 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
     });
   });
 
-  it('supports audit logging block/resume, log deletion, scheduled messages deletion, approvals cleanup, and blocked user data deletion', async () => {
+  it('supports append-only audit logging block/resume, reversible archiving, and archived records restoration flows', async () => {
     const user = userEvent.setup();
     mockAuthenticatedAdmin();
 
-    // 1. Audit logging block/resume & deletion
+    // 1. Audit logging block/resume (strictly append-only: no delete/purge actions)
     mockedAdminService.listAuditLogs.mockResolvedValue({
       items: [
         {
@@ -563,16 +594,15 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
       enabled: false,
       updatedAt: '2026-12-07T10:00:00.000Z',
     });
-    mockedAdminService.deleteAuditLog.mockResolvedValue({
-      deletedLogId: 'audit-del-1',
-      message: 'Audit log entry removed from database.',
-    });
 
     window.history.pushState({}, '', '/admin/audit-logs');
     render(<App />);
 
     expect(await screen.findByText('Blocked Person')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Block Audit Logging' }));
+    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Purge|Clear/i })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Pause Audit Capture' }));
     await waitFor(() => {
       expect(mockedAdminService.setAuditLoggingEnabled).toHaveBeenCalledWith({
         enabled: false,
@@ -580,18 +610,7 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
       });
     });
 
-    await user.click(screen.getByRole('button', { name: 'Delete' }));
-    await user.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm Delete' }),
-    );
-    await waitFor(() => {
-      expect(mockedAdminService.deleteAuditLog).toHaveBeenCalledWith({
-        logId: 'audit-del-1',
-        csrfToken: 'admin-csrf-1',
-      });
-    });
-
-    // 2. Scheduled messages storage view & delete
+    // 2. Scheduled messages storage view & reversible archive
     mockedAdminService.listMessages.mockResolvedValue({
       items: [
         {
@@ -618,9 +637,9 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
       pageSize: 20,
       totalPages: 1,
     });
-    mockedAdminService.deleteMessage.mockResolvedValue({
-      deletedMessageId: 'msg-admin-1',
-      message: 'Scheduled message permanently deleted from database.',
+    mockedAdminService.archiveMessage.mockResolvedValue({
+      archivedMessageId: 'msg-admin-1',
+      message: 'Message record reversibly archived out of active queue.',
     });
 
     cleanup();
@@ -628,18 +647,22 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
     render(<App />);
 
     expect(await screen.findByText('Client A')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Delete' }));
-    await user.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm Delete' }),
+    await user.click(screen.getByRole('button', { name: 'Archive' }));
+    const msgDialog = await screen.findByRole('dialog');
+    await user.type(
+      within(msgDialog).getByLabelText('Archive reason (optional)'),
+      'Clear historical queue',
     );
+    await user.click(within(msgDialog).getByRole('button', { name: 'Confirm Archive' }));
     await waitFor(() => {
-      expect(mockedAdminService.deleteMessage).toHaveBeenCalledWith({
+      expect(mockedAdminService.archiveMessage).toHaveBeenCalledWith({
         messageId: 'msg-admin-1',
+        reason: 'Clear historical queue',
         csrfToken: 'admin-csrf-1',
       });
     });
 
-    // 3. Delete suspended/blocked user data from /admin/users
+    // 3. Reversibly archive suspended/blocked user from /admin/users
     mockedAdminService.listUsers.mockResolvedValue({
       items: [
         {
@@ -659,9 +682,9 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
       pageSize: 10,
       totalPages: 1,
     });
-    mockedAdminService.deleteUser.mockResolvedValue({
-      deletedUserId: 'u-blocked-1',
-      message: 'User account and associated data permanently deleted from the database.',
+    mockedAdminService.archiveUser.mockResolvedValue({
+      archivedUserId: 'u-blocked-1',
+      message: 'User account archived cleanly while preserving all historical data.',
     });
 
     cleanup();
@@ -669,15 +692,225 @@ describe('Admin Portal UI & Workflows (Prompt 04/10)', () => {
     render(<App />);
 
     expect(await screen.findByText('Blocked User')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Delete' }));
-    await user.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete Permanently' }),
+    await user.click(screen.getByRole('button', { name: 'Archive' }));
+    const userArchiveDialog = await screen.findByRole('dialog');
+    await user.type(
+      within(userArchiveDialog).getByLabelText('Archive reason (optional)'),
+      'Account archived by reviewer',
     );
+    await user.click(within(userArchiveDialog).getByRole('button', { name: 'Confirm Archive' }));
     await waitFor(() => {
-      expect(mockedAdminService.deleteUser).toHaveBeenCalledWith({
+      expect(mockedAdminService.archiveUser).toHaveBeenCalledWith({
         userId: 'u-blocked-1',
+        reason: 'Account archived by reviewer',
+        internalNote: undefined,
         csrfToken: 'admin-csrf-1',
       });
+    });
+
+    // 4. Inspect /admin/archived tabs & restore user + check conflict error feedback
+    mockedAdminService.listArchivedUsers.mockResolvedValue({
+      items: [
+        {
+          id: 'u-blocked-1',
+          fullName: 'Blocked User',
+          email: 'blocked@test.com',
+          role: 'USER',
+          emailVerified: true,
+          accountStatus: 'SUSPENDED',
+          lastLoginAt: null,
+          createdAt: '2026-12-01T10:00:00.000Z',
+          updatedAt: '2026-12-01T10:00:00.000Z',
+          archivedAt: '2026-12-08T08:00:00.000Z',
+          archivedBy: 'admin-1',
+          archivedByName: 'Chief Admin',
+          archivedByEmail: 'admin@platform.test',
+          archiveReason: 'Account archived by reviewer',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedAdminService.listArchivedApprovals.mockResolvedValue({
+      items: [],
+      totalCount: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedAdminService.listArchivedMessages.mockResolvedValue({
+      items: [
+        {
+          id: 'msg-admin-1',
+          userId: 'u-blocked-1',
+          userFullName: 'Blocked User',
+          userEmail: 'blocked@test.com',
+          userAccountStatus: 'SUSPENDED',
+          recipientName: 'Client A',
+          recipientPhoneE164: '+15550001111',
+          messageType: 'TEMPLATE',
+          renderedBody: 'Hello reminder',
+          templateName: 'reminder',
+          status: 'SCHEDULED',
+          scheduledForUtc: '2026-12-01T10:00:00.000Z',
+          timezone: 'UTC',
+          failureReason: null,
+          sentAt: null,
+          createdAt: '2026-11-30T10:00:00.000Z',
+          archivedAt: '2026-12-08T08:00:00.000Z',
+          archivedBy: 'admin-1',
+          archivedByName: 'Chief Admin',
+          archivedByEmail: 'admin@platform.test',
+          archiveReason: 'Past-due queue cleanup',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedAdminService.listArchivedContacts.mockResolvedValue({
+      items: [],
+      totalCount: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedAdminService.restoreUser.mockResolvedValue({
+      restoredUserId: 'u-blocked-1',
+      message: 'User account restored.',
+    });
+    mockedAdminService.restoreMessage.mockRejectedValueOnce(
+      new ApiClientError({
+        status: 409,
+        code: 'CONFLICT',
+        message: 'Cannot restore a SCHEDULED queue item whose send time has passed.',
+      }),
+    );
+
+    cleanup();
+    window.history.pushState({}, '', '/admin/archived');
+    render(<App />);
+
+    expect(await screen.findByText('Account archived by reviewer')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Restore' }));
+    const restoreDialog = await screen.findByRole('dialog');
+    await user.type(
+      within(restoreDialog).getByLabelText('Internal restore note (optional)'),
+      'Reviewed reactivation eligibility',
+    );
+    await user.click(within(restoreDialog).getByRole('button', { name: 'Confirm Restore' }));
+    await waitFor(() => {
+      expect(mockedAdminService.restoreUser).toHaveBeenCalledWith({
+        userId: 'u-blocked-1',
+        internalNote: 'Reviewed reactivation eligibility',
+        csrfToken: 'admin-csrf-1',
+      });
+    });
+
+    // Switch to Archived Messages tab & verify error feedback on blocked restore
+    await user.click(screen.getByRole('tab', { name: 'Archived Messages' }));
+    expect(await screen.findByText('Client A')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Restore' }));
+    const restoreMsgDialog = await screen.findByRole('dialog');
+    await user.click(within(restoreMsgDialog).getByRole('button', { name: 'Confirm Restore' }));
+    expect(
+      await screen.findByText('Cannot restore a SCHEDULED queue item whose send time has passed.'),
+    ).toBeInTheDocument();
+  });
+
+  it('supports Unverified Users navigation and Notification Delivery History audit console', async () => {
+    const user = userEvent.setup();
+    mockAuthenticatedAdmin();
+    mockedAdminService.getDashboardStats.mockResolvedValue({
+      totalUsers: 5,
+      emailVerificationPending: 1,
+      pendingApproval: 1,
+      approvedUsers: 2,
+      rejectedUsers: 0,
+      suspendedUsers: 1,
+    });
+    mockedAdminService.getRecentActivity.mockResolvedValue([]);
+    mockedAdminService.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 'u-unverified-1',
+          email: 'pending.otp@test.com',
+          fullName: 'Otp Pending User',
+          role: 'USER',
+          accountStatus: 'EMAIL_VERIFICATION_PENDING',
+          emailVerified: false,
+          lastLoginAt: null,
+          createdAt: '2026-12-08T09:00:00.000Z',
+          updatedAt: '2026-12-08T09:00:00.000Z',
+        },
+      ],
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+    mockedAdminService.listNotifications.mockResolvedValue({
+      items: [
+        {
+          id: 'notif-log-1',
+          userId: 'u-1',
+          recipientEmail: 'customer@test.com',
+          recipientName: 'Customer One',
+          category: 'MESSAGE_FAILURE_ALERT',
+          provider: 'brevo',
+          providerMessageId: '<brevo-fail-99>',
+          status: 'SENT',
+          providerEventStatus: 'delivered',
+          errorMessage: null,
+          attemptCount: 1,
+          relatedEntityType: 'scheduled_messages',
+          relatedEntityId: 'msg-1',
+          deliveredAt: '2026-12-08T10:02:00.000Z',
+          bouncedAt: null,
+          createdAt: '2026-12-08T10:01:00.000Z',
+        },
+      ],
+      summary: {
+        sentCount: 12,
+        failedCount: 1,
+        deliveredCount: 11,
+        bouncedCount: 0,
+      },
+      totalCount: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+
+    cleanup();
+    window.history.pushState({}, '', '/admin/dashboard');
+    render(<App />);
+
+    const adminNav = await screen.findByLabelText('Administrator navigation');
+    await user.click(within(adminNav).getByRole('link', { name: 'Unverified Users' }));
+    expect(await screen.findByText('Otp Pending User')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(mockedAdminService.listUsers).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'EMAIL_VERIFICATION_PENDING' }),
+      );
+    });
+
+    await user.click(within(adminNav).getByRole('link', { name: 'Notifications' }));
+    expect(
+      await screen.findByText('Platform Notification & Email Outbox History'),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('customer@test.com')).toBeInTheDocument();
+    expect(screen.getByText('12')).toBeInTheDocument();
+    expect(screen.getByText('<brevo-fail-99>')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Delivery status'), 'FAILED');
+    await waitFor(() => {
+      expect(mockedAdminService.listNotifications).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'FAILED' }),
+      );
     });
   });
 });

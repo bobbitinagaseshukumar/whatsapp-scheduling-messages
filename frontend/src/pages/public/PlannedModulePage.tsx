@@ -23,7 +23,7 @@ export function PlannedModulePage({
       <Card>
         <div className="mb-4 flex items-center justify-between">
           <Badge tone="info">{promptStage}</Badge>
-          <span className="text-xs text-slate-400">Planned Route Placeholder</span>
+          <span className="text-xs text-slate-400">Navigation</span>
         </div>
         <EmptyState
           icon={<Layers className="h-6 w-6" />}

@@ -18,6 +18,7 @@ export type SharedPrecheckFailureCode =
   | 'ACCOUNT_NOT_APPROVED'
   | 'CONNECTION_INACTIVE'
   | 'CONTACT_INACTIVE'
+  | 'MESSAGE_ARCHIVED'
   | 'INVALID_PHONE_NUMBER'
   | 'CONSENT_REVOKED'
   | 'CONSENT_REQUIRED'
@@ -33,6 +34,7 @@ export interface DispatchPrecheckInput {
   maxRetries: number;
   messageType: SharedMessageType;
   recipientPhoneE164: string;
+  messageArchivedAt?: Date | string | null;
   userAccountStatus: string;
   userDeletedAt: Date | string | null;
   connectionStatus: string;
@@ -43,6 +45,7 @@ export interface DispatchPrecheckInput {
   keyVersion: string | null;
   contactExists: boolean;
   contactIsActive: boolean | null;
+  contactArchivedAt?: Date | string | null;
   contactValidationStatus: string | null;
   contactConsentStatus: string | null;
   contactLastInboundAt: Date | string | null;
@@ -89,11 +92,19 @@ export function evaluateDispatchPrechecks(
     return { kind: 'ALREADY_HANDLED' };
   }
 
+  if (parseOptionalTimestampMs(ctx.messageArchivedAt) !== null) {
+    return {
+      kind: 'BLOCKED_PRECHECK',
+      code: 'MESSAGE_ARCHIVED',
+      reason: 'Scheduled message was archived before dispatch.',
+    };
+  }
+
   if (ctx.userAccountStatus !== 'APPROVED' || ctx.userDeletedAt !== null) {
     return {
       kind: 'BLOCKED_PRECHECK',
       code: 'ACCOUNT_NOT_APPROVED',
-      reason: 'Sender workspace account is not approved or active.',
+      reason: 'Sender workspace account is archived, suspended, or not approved.',
     };
   }
 
@@ -112,11 +123,18 @@ export function evaluateDispatchPrechecks(
     };
   }
 
-  if (!ctx.contactExists || !ctx.contactIsActive) {
+  if (
+    !ctx.contactExists ||
+    parseOptionalTimestampMs(ctx.contactArchivedAt) !== null ||
+    !ctx.contactIsActive
+  ) {
     return {
       kind: 'BLOCKED_PRECHECK',
       code: 'CONTACT_INACTIVE',
-      reason: 'Recipient contact was deleted or deactivated.',
+      reason:
+        parseOptionalTimestampMs(ctx.contactArchivedAt) !== null
+          ? 'Recipient contact is archived and cannot receive scheduled messages.'
+          : 'Recipient contact was archived or deactivated.',
     };
   }
 

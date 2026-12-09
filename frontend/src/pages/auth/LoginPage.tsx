@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Sparkles } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ApiClientError } from '../../api/client';
@@ -11,9 +11,11 @@ import { useAuth } from '../../hooks/useAuth';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import {
   authenticateWithFirebaseAndBackend,
+  completePendingGoogleRedirect,
   navigateForAccountStateError,
   signInWithGoogleAndBackend,
 } from '../../integrations/firebaseAuthFlow';
+import { firebaseClient } from '../../integrations/firebaseClient';
 import {
   loginFormSchema,
   registerLiveEmailField,
@@ -27,6 +29,7 @@ export function LoginPage() {
   const location = useLocation();
   const { setAuthenticatedSession } = useAuth();
   const [serverError, setServerError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
   usePageMeta({
@@ -63,8 +66,43 @@ export function LoginPage() {
     return isSafeDestination ? requestedFrom! : defaultDestination;
   };
 
+  useEffect(() => {
+    let active = true;
+    const pendingRedirect = Boolean(firebaseClient.hasPendingGoogleRedirect?.());
+    if (pendingRedirect) {
+      setIsGoogleLoading(true);
+      setInfoMessage('Completing Google sign-in...');
+    }
+
+    completePendingGoogleRedirect({
+      onAuthenticated: setAuthenticatedSession,
+      navigate,
+      resolveAuthenticatedDestination: resolveDestination,
+    })
+      .catch((error) => {
+        if (!active) return;
+        setInfoMessage(null);
+        setServerError(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Unable to complete Google sign-in right now.',
+        );
+      })
+      .finally(() => {
+        if (active && pendingRedirect) {
+          setIsGoogleLoading(false);
+          setInfoMessage(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const onSubmit = async (values: LoginFormValues) => {
     setServerError(null);
+    setInfoMessage(null);
 
     try {
       const response = await authenticateWithFirebaseAndBackend({
@@ -101,14 +139,20 @@ export function LoginPage() {
 
   const handleGoogleLogin = async () => {
     setServerError(null);
+    setInfoMessage(null);
     setIsGoogleLoading(true);
+    let redirected = false;
     try {
-      await signInWithGoogleAndBackend({
+      const result = await signInWithGoogleAndBackend({
         rememberMe: rememberMeValue,
         onAuthenticated: setAuthenticatedSession,
         navigate,
         resolveAuthenticatedDestination: resolveDestination,
       });
+      if (result.redirected) {
+        redirected = true;
+        setInfoMessage('Redirecting to Google Sign-In...');
+      }
     } catch (error) {
       setServerError(
         error instanceof Error && error.message
@@ -116,7 +160,9 @@ export function LoginPage() {
           : 'Unable to complete Google sign-in right now. Please try again.',
       );
     } finally {
-      setIsGoogleLoading(false);
+      if (!redirected) {
+        setIsGoogleLoading(false);
+      }
     }
   };
 
@@ -142,6 +188,15 @@ export function LoginPage() {
             Sign in with your email and password or continue with Google below.
           </p>
         </div>
+
+        {infoMessage && (
+          <div
+            role="status"
+            className="rounded-xl border border-brand-200 bg-brand-50 px-3.5 py-3 text-sm text-brand-900"
+          >
+            {infoMessage}
+          </div>
+        )}
 
         {serverError && (
           <div

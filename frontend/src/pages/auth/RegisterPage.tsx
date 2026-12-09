@@ -1,5 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiClientError } from '../../api/client';
@@ -13,7 +13,10 @@ import { Button, Input } from '../../components/common';
 import { ADMIN_ROUTES, AUTH_ROUTES, PUBLIC_ROUTES, USER_ROUTES } from '../../constants/routes';
 import { useAuth } from '../../hooks/useAuth';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { signInWithGoogleAndBackend } from '../../integrations/firebaseAuthFlow';
+import {
+  completePendingGoogleRedirect,
+  signInWithGoogleAndBackend,
+} from '../../integrations/firebaseAuthFlow';
 import { firebaseClient, type FirebaseRegistrationHandle } from '../../integrations/firebaseClient';
 import {
   registerFormSchema,
@@ -26,6 +29,7 @@ export function RegisterPage() {
   const navigate = useNavigate();
   const { setAuthenticatedSession } = useAuth();
   const [serverError, setServerError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [isPasswordFocused, setIsPasswordFocused] = useState(false);
@@ -57,13 +61,52 @@ export function RegisterPage() {
   const passwordValue = watch('password', '');
   const passwordField = register('password');
 
+  useEffect(() => {
+    let active = true;
+    const pendingRedirect = Boolean(firebaseClient.hasPendingGoogleRedirect?.());
+    if (pendingRedirect) {
+      setIsGoogleLoading(true);
+      setInfoMessage('Completing Google sign-up...');
+    }
+
+    completePendingGoogleRedirect({
+      onAuthenticated: setAuthenticatedSession,
+      navigate,
+      resolveAuthenticatedDestination: (user) =>
+        user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+          ? ADMIN_ROUTES.DASHBOARD
+          : USER_ROUTES.DASHBOARD,
+    })
+      .catch((error) => {
+        if (!active) return;
+        setInfoMessage(null);
+        setServerError(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Unable to complete Google sign-up right now.',
+        );
+      })
+      .finally(() => {
+        if (active && pendingRedirect) {
+          setIsGoogleLoading(false);
+          setInfoMessage(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const onSubmit = async (values: RegisterFormValues) => {
     setServerError(null);
+    setInfoMessage(null);
     setPendingVerificationEmail(null);
 
     let firebaseHandle: FirebaseRegistrationHandle | null = null;
 
     try {
+      await firebaseClient.ensureInitialized?.();
       if (firebaseClient.isConfigured()) {
         firebaseHandle = await firebaseClient.registerWithEmailPassword({
           email: values.email,
@@ -89,6 +132,8 @@ export function RegisterPage() {
             },
       );
 
+      await firebaseClient.signOut();
+
       navigate(AUTH_ROUTES.VERIFY_EMAIL, {
         state: {
           email: values.email,
@@ -99,9 +144,10 @@ export function RegisterPage() {
       });
     } catch (error) {
       if (error instanceof ApiClientError) {
-        if (firebaseHandle && error.code !== 'ACCOUNT_VERIFICATION_PENDING') {
+        if (firebaseHandle && error.status !== 409) {
           await firebaseHandle.cleanupUnlinkedUser();
         }
+        await firebaseClient.signOut();
         setServerError(error.message);
         if (error.code === 'ACCOUNT_VERIFICATION_PENDING') {
           setPendingVerificationEmail(values.email);
@@ -110,6 +156,7 @@ export function RegisterPage() {
         if (firebaseHandle) {
           await firebaseHandle.cleanupUnlinkedUser();
         }
+        await firebaseClient.signOut();
         setServerError(
           error instanceof Error && error.message
             ? error.message
@@ -121,10 +168,12 @@ export function RegisterPage() {
 
   const handleGoogleSignUp = async () => {
     setServerError(null);
+    setInfoMessage(null);
     setPendingVerificationEmail(null);
     setIsGoogleLoading(true);
+    let redirected = false;
     try {
-      await signInWithGoogleAndBackend({
+      const result = await signInWithGoogleAndBackend({
         rememberMe: false,
         onAuthenticated: setAuthenticatedSession,
         navigate,
@@ -133,6 +182,10 @@ export function RegisterPage() {
             ? ADMIN_ROUTES.DASHBOARD
             : USER_ROUTES.DASHBOARD,
       });
+      if (result.redirected) {
+        redirected = true;
+        setInfoMessage('Redirecting to Google Sign-In...');
+      }
     } catch (error) {
       setServerError(
         error instanceof Error && error.message
@@ -140,7 +193,9 @@ export function RegisterPage() {
           : 'Unable to register with Google right now. Please try again.',
       );
     } finally {
-      setIsGoogleLoading(false);
+      if (!redirected) {
+        setIsGoogleLoading(false);
+      }
     }
   };
 
@@ -158,6 +213,15 @@ export function RegisterPage() {
       }
     >
       <div className="space-y-5">
+        {infoMessage && (
+          <div
+            role="status"
+            className="rounded-xl border border-brand-200 bg-brand-50 px-3.5 py-3 text-sm text-brand-900"
+          >
+            {infoMessage}
+          </div>
+        )}
+
         {serverError && (
           <div
             role="alert"

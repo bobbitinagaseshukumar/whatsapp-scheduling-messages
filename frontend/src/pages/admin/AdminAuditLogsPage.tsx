@@ -1,4 +1,4 @@
-import { PauseCircle, PlayCircle, Search, Trash2 } from 'lucide-react';
+import { PauseCircle, PlayCircle, Search } from 'lucide-react';
 import { useState } from 'react';
 import { PaginationBar } from '../../components/admin';
 import {
@@ -7,7 +7,6 @@ import {
   Card,
   EmptyState,
   Input,
-  Modal,
   Select,
   Skeleton,
   Table,
@@ -16,55 +15,35 @@ import {
 import {
   useAdminAuditLogs,
   useAuditLoggingSetting,
-  useDeleteAuditLogMutation,
-  usePurgeAuditLogsMutation,
   useSetAuditLoggingMutation,
 } from '../../hooks/useAdmin';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import type { AdminAuditLogItem } from '../../types/admin';
 
 export function AdminAuditLogsPage() {
   usePageMeta({
     title: 'Audit Logs — Admin Portal',
-    description: 'Audit trail and storage controls for administrator and security actions.',
+    description: 'Immutable append-only audit trail for administrator and security actions.',
   });
 
   const [actionFilter, setActionFilter] = useState('');
   const [searchInput, setSearchInput] = useState('');
+  const debouncedSearch = useDebouncedValue(searchInput, 250);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [confirmDelete, setConfirmDelete] = useState<
-    | { mode: 'single'; row: AdminAuditLogItem }
-    | { mode: 'purge'; olderThanDays?: number; title: string; description: string }
-    | null
-  >(null);
 
   const logsQuery = useAdminAuditLogs({
     action: actionFilter || undefined,
-    search: searchInput.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
     page,
     pageSize,
   });
 
   const settingQuery = useAuditLoggingSetting();
   const toggleAuditLoggingMutation = useSetAuditLoggingMutation();
-  const deleteLogMutation = useDeleteAuditLogMutation();
-  const purgeLogsMutation = usePurgeAuditLogsMutation();
 
   const auditLoggingEnabled = settingQuery.data?.enabled !== false;
-
-  const handleConfirmDelete = async () => {
-    if (!confirmDelete) return;
-    if (confirmDelete.mode === 'single') {
-      await deleteLogMutation.mutateAsync(confirmDelete.row.id);
-    } else {
-      await purgeLogsMutation.mutateAsync({
-        action: actionFilter || undefined,
-        olderThanDays: confirmDelete.olderThanDays,
-      });
-    }
-    setConfirmDelete(null);
-  };
 
   const columns: Array<TableColumn<AdminAuditLogItem>> = [
     {
@@ -119,21 +98,6 @@ export function AdminAuditLogsPage() {
         </code>
       ),
     },
-    {
-      key: 'actions',
-      header: 'Actions',
-      render: (row) => (
-        <Button
-          type="button"
-          variant="danger"
-          size="sm"
-          leftIcon={<Trash2 className="h-3.5 w-3.5" />}
-          onClick={() => setConfirmDelete({ mode: 'single', row })}
-        >
-          Delete
-        </Button>
-      ),
-    },
   ];
 
   return (
@@ -143,15 +107,15 @@ export function AdminAuditLogsPage() {
           <div>
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold text-navy-900">
-                Audit Capture &amp; Storage Control
+                Immutable Append-Only Audit Trail
               </h2>
               <Badge tone={auditLoggingEnabled ? 'success' : 'warning'}>
-                {auditLoggingEnabled ? 'Recording Active' : 'Audit Logging Blocked'}
+                {auditLoggingEnabled ? 'Recording Active' : 'Audit Logging Paused'}
               </Badge>
             </div>
             <p className="mt-1 text-xs text-slate-500">
-              Block routine audit logging to save database storage, or delete individual / older
-              audit entries.
+              All administrator, security, and lifecycle events are permanently retained as
+              append-only audit history and cannot be edited or deleted.
             </p>
           </div>
 
@@ -170,42 +134,7 @@ export function AdminAuditLogsPage() {
               isLoading={toggleAuditLoggingMutation.isPending}
               onClick={() => void toggleAuditLoggingMutation.mutateAsync(!auditLoggingEnabled)}
             >
-              {auditLoggingEnabled ? 'Block Audit Logging' : 'Resume Audit Logging'}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() =>
-                setConfirmDelete({
-                  mode: 'purge',
-                  olderThanDays: 30,
-                  title: 'Clear Audit Logs Older Than 30 Days',
-                  description:
-                    'Removes audit log entries older than 30 days matching the current action filter from the database.',
-                })
-              }
-            >
-              Clear Older Than 30d
-            </Button>
-            <Button
-              type="button"
-              variant="danger"
-              size="sm"
-              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
-              onClick={() =>
-                setConfirmDelete({
-                  mode: 'purge',
-                  title: actionFilter
-                    ? `Delete All "${actionFilter}" Logs`
-                    : 'Clear All Audit Logs',
-                  description: actionFilter
-                    ? `Permanently deletes all stored "${actionFilter}" audit log entries from the database.`
-                    : 'Permanently deletes all stored audit log entries from the database to free storage.',
-                })
-              }
-            >
-              Clear Audit Logs
+              {auditLoggingEnabled ? 'Pause Audit Capture' : 'Resume Audit Capture'}
             </Button>
           </div>
         </div>
@@ -299,48 +228,6 @@ export function AdminAuditLogsPage() {
             }}
           />
         </>
-      )}
-
-      {confirmDelete && (
-        <Modal
-          isOpen
-          onClose={() => {
-            if (!deleteLogMutation.isPending && !purgeLogsMutation.isPending) {
-              setConfirmDelete(null);
-            }
-          }}
-          title={confirmDelete.mode === 'single' ? 'Delete Audit Log Entry' : confirmDelete.title}
-          description={
-            confirmDelete.mode === 'single'
-              ? `Remove "${confirmDelete.row.action}" event (${new Date(confirmDelete.row.createdAt).toLocaleString()}) from database?`
-              : confirmDelete.description
-          }
-          footer={
-            <>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={deleteLogMutation.isPending || purgeLogsMutation.isPending}
-                onClick={() => setConfirmDelete(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                variant="danger"
-                isLoading={deleteLogMutation.isPending || purgeLogsMutation.isPending}
-                onClick={() => void handleConfirmDelete()}
-              >
-                Confirm Delete
-              </Button>
-            </>
-          }
-        >
-          <p className="text-sm text-slate-600">
-            This action permanently deletes the selected audit log data from PostgreSQL and cannot
-            be undone.
-          </p>
-        </Modal>
       )}
     </div>
   );

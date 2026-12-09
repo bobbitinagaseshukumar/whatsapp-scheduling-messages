@@ -56,7 +56,7 @@ export const verifyEmailFormSchema = z.object({
 export const loginFormSchema = z.object({
   email: emailSchema,
   password: z.string().min(1, 'Password is required'),
-  rememberMe: z.boolean().default(false),
+  rememberMe: z.boolean(),
 });
 
 export const forgotPasswordFormSchema = z.object({

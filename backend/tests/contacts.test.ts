@@ -40,7 +40,7 @@ import { MAX_CSV_IMPORT_ROWS, neutralizeCsvCellForExport } from '../src/utils/cs
 class InMemoryContactsPlatformStore implements AuthRepository, ContactsRepository {
   public users: AuthUserRecord[] = [];
   public sessions: UserSessionRecord[] = [];
-  public contacts: ContactRecord[] = [];
+  public contacts: Array<ContactRecord & { archivedAt?: Date | null }> = [];
   public tags: Array<ContactTagItem & { userId: string; normalizedName: string }> = [];
   public assignments: Array<{ userId: string; contactId: string; tagId: string }> = [];
   public consentEvents: ContactConsentEventRecord[] = [];
@@ -179,7 +179,7 @@ class InMemoryContactsPlatformStore implements AuthRepository, ContactsRepositor
     params: ListContactsParams,
   ): Promise<PaginatedResult<ContactRecord> & { totalPages: number; stats: ContactStatsSummary }> {
     const owned = this.contacts
-      .filter((c) => c.userId === params.userId)
+      .filter((c) => c.userId === params.userId && c.isActive && !c.archivedAt)
       .map((c) => ({ ...c, tags: this.hydrateTags(params.userId, c.id) }));
 
     const stats: ContactStatsSummary = {
@@ -238,14 +238,18 @@ class InMemoryContactsPlatformStore implements AuthRepository, ContactsRepositor
   }
 
   async getContactById(userId: string, contactId: string): Promise<ContactRecord | null> {
-    const found = this.contacts.find((c) => c.id === contactId && c.userId === userId);
+    const found = this.contacts.find(
+      (c) => c.id === contactId && c.userId === userId && c.isActive && !c.archivedAt,
+    );
     if (!found) return null;
     return { ...found, tags: this.hydrateTags(userId, found.id) };
   }
 
   async getContactsByIds(userId: string, contactIds: string[]): Promise<ContactRecord[]> {
     return this.contacts
-      .filter((c) => c.userId === userId && contactIds.includes(c.id))
+      .filter(
+        (c) => c.userId === userId && c.isActive && !c.archivedAt && contactIds.includes(c.id),
+      )
       .map((c) => ({ ...c, tags: this.hydrateTags(userId, c.id) }));
   }
 
@@ -258,6 +262,54 @@ class InMemoryContactsPlatformStore implements AuthRepository, ContactsRepositor
     );
   }
 
+  async findPhoneConflictsByUser(
+    userId: string,
+    phonesE164: string[],
+  ): Promise<Map<string, { id: string; archived: boolean }>> {
+    const targetSet = new Set(phonesE164);
+    const conflicts = new Map<string, { id: string; archived: boolean }>();
+    for (const c of this.contacts) {
+      if (c.userId === userId && targetSet.has(c.phoneE164)) {
+        conflicts.set(c.phoneE164, {
+          id: c.id,
+          archived: !c.isActive || Boolean(c.archivedAt),
+        });
+      }
+    }
+    return conflicts;
+  }
+
+  async listArchivedContacts(params: {
+    userId: string;
+    search?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<PaginatedResult<ContactRecord> & { totalPages: number }> {
+    const filtered = this.contacts
+      .filter((c) => c.userId === params.userId && (!c.isActive || Boolean(c.archivedAt)))
+      .filter((c) => {
+        if (!params.search?.trim()) return true;
+        const q = params.search.trim().toLowerCase();
+        return (
+          c.fullName.toLowerCase().includes(q) ||
+          c.phoneE164.toLowerCase().includes(q) ||
+          (c.email ?? '').toLowerCase().includes(q) ||
+          (c.company ?? '').toLowerCase().includes(q)
+        );
+      })
+      .map((c) => ({ ...c, tags: this.hydrateTags(params.userId, c.id) }));
+    const totalCount = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / params.pageSize));
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: filtered.slice(offset, offset + params.pageSize),
+      totalCount,
+      page: params.page,
+      pageSize: params.pageSize,
+      totalPages,
+    };
+  }
+
   async validateOwnedTagIds(userId: string, tagIds: string[]): Promise<boolean> {
     const unique = Array.from(new Set(tagIds));
     const ownedSet = new Set(this.tags.filter((t) => t.userId === userId).map((t) => t.id));
@@ -265,7 +317,15 @@ class InMemoryContactsPlatformStore implements AuthRepository, ContactsRepositor
   }
 
   async createContact(input: CreateContactRepoInput): Promise<ContactRecord> {
-    if (this.contacts.some((c) => c.userId === input.userId && c.phoneE164 === input.phoneE164)) {
+    if (
+      this.contacts.some(
+        (c) =>
+          c.userId === input.userId &&
+          c.phoneE164 === input.phoneE164 &&
+          c.isActive &&
+          !c.archivedAt,
+      )
+    ) {
       throw Object.assign(new Error('Duplicate'), {
         code: '23505',
         constraint: 'uq_contacts_user_phone_e164',
@@ -318,7 +378,7 @@ class InMemoryContactsPlatformStore implements AuthRepository, ContactsRepositor
 
   async updateContact(input: UpdateContactRepoInput): Promise<ContactRecord | null> {
     const contact = this.contacts.find(
-      (c) => c.id === input.contactId && c.userId === input.userId,
+      (c) => c.id === input.contactId && c.userId === input.userId && c.isActive && !c.archivedAt,
     );
     if (!contact) return null;
 
@@ -358,25 +418,47 @@ class InMemoryContactsPlatformStore implements AuthRepository, ContactsRepositor
     return { ...contact, tags: this.hydrateTags(input.userId, contact.id) };
   }
 
-  async deleteContact(
+  async archiveContact(
+    userId: string,
+    contactId: string,
+    reason: string | null,
+    auditLog: AuditLogInput,
+  ): Promise<ContactRecord | null> {
+    const target = this.contacts.find(
+      (c) => c.id === contactId && c.userId === userId && c.isActive && !c.archivedAt,
+    );
+    if (!target) return null;
+    target.isActive = false;
+    target.archivedAt = new Date();
+    target.archivedBy = userId;
+    target.archiveReason = reason ?? 'Archived from active directory by workspace owner';
+    target.updatedAt = new Date();
+    // Archiving never deletes permanent contact, tag assignments, or consent history records
+    await this.recordAuditLog(auditLog);
+    return { ...target, tags: this.hydrateTags(userId, contactId) };
+  }
+
+  async restoreContact(
     userId: string,
     contactId: string,
     auditLog: AuditLogInput,
-  ): Promise<boolean> {
-    const index = this.contacts.findIndex((c) => c.id === contactId && c.userId === userId);
-    if (index === -1) return false;
-    this.contacts.splice(index, 1);
-    this.assignments = this.assignments.filter(
-      (a) => !(a.userId === userId && a.contactId === contactId),
+  ): Promise<ContactRecord | null> {
+    const target = this.contacts.find(
+      (c) => c.id === contactId && c.userId === userId && (!c.isActive || Boolean(c.archivedAt)),
     );
-    // Contact deletion never mutates or clears immutable consent audit records
+    if (!target) return null;
+    target.isActive = true;
+    target.archivedAt = null;
+    target.archivedBy = null;
+    target.archiveReason = null;
+    target.updatedAt = new Date();
     await this.recordAuditLog(auditLog);
-    return true;
+    return { ...target, tags: this.hydrateTags(userId, contactId) };
   }
 
   async updateContactConsent(input: UpdateConsentRepoInput): Promise<ContactRecord | null> {
     const contact = this.contacts.find(
-      (c) => c.id === input.contactId && c.userId === input.userId,
+      (c) => c.id === input.contactId && c.userId === input.userId && c.isActive && !c.archivedAt,
     );
     if (!contact) return null;
 
@@ -785,8 +867,17 @@ describe('Contacts Management, Tags, Consent & CSV Import APIs (Prompt 07/10)', 
     expect(
       (
         await bobAuth.agent
-          .delete(`/api/v1/contacts/${contactId}`)
+          .post(`/api/v1/contacts/${contactId}/archive`)
           .set('X-CSRF-Token', bobAuth.csrfToken)
+          .send({ reason: 'Unauthorized attempt' })
+      ).status,
+    ).toBe(404);
+    // Legacy DELETE route on contacts is permanently removed (404)
+    expect(
+      (
+        await aliceAuth.agent
+          .delete(`/api/v1/contacts/${contactId}`)
+          .set('X-CSRF-Token', aliceAuth.csrfToken)
       ).status,
     ).toBe(404);
 
@@ -795,7 +886,7 @@ describe('Contacts Management, Tags, Consent & CSV Import APIs (Prompt 07/10)', 
     expect((await aliceAuth.agent.get('/api/v1/contacts')).status).toBe(403);
   });
 
-  it('supports tag creation, renaming, deletion without removing contacts, and preserves consent audit history on delete', async () => {
+  it('supports tag creation, renaming, deletion without removing contacts, reversible archiving, duplicate conflict guard, and consent preservation on restore', async () => {
     const store = new InMemoryContactsPlatformStore();
     const authService = new AuthService({ repository: store, emailSender: new StubBrevoSender() });
     const contactsService = new ContactsService(store);
@@ -860,12 +951,40 @@ describe('Contacts Management, Tags, Consent & CSV Import APIs (Prompt 07/10)', 
     const historyRes = await agent.get(`/api/v1/contacts/${contactId}/consent-history`);
     expect(historyRes.body.data.events).toHaveLength(3);
 
-    const deleteContactRes = await agent
-      .delete(`/api/v1/contacts/${contactId}`)
-      .set('X-CSRF-Token', csrfToken);
-    expect(deleteContactRes.status).toBe(200);
+    const archiveContactRes = await agent
+      .post(`/api/v1/contacts/${contactId}/archive`)
+      .set('X-CSRF-Token', csrfToken)
+      .send({ reason: 'Temporary pause' });
+    expect(archiveContactRes.status).toBe(200);
+    // Non-destructive archival: row remains stored with archivedAt while active views exclude it
+    expect(store.contacts.find((c) => c.id === contactId)?.archivedAt).toBeInstanceOf(Date);
     expect(store.consentEvents).toHaveLength(3);
     expect(store.consentEvents[0]?.contactId).toBe(contactId);
+
+    // Archived directory lists the archived contact
+    const archivedListRes = await agent.get('/api/v1/contacts/archived');
+    expect(archivedListRes.status).toBe(200);
+    expect(archivedListRes.body.data.items).toHaveLength(1);
+    expect(archivedListRes.body.data.items[0].id).toBe(contactId);
+
+    // Re-creating the same E.164 phone while archived returns explicit 409 restore conflict
+    const dupArchivedRes = await agent
+      .post('/api/v1/contacts')
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        fullName: 'Duplicate Priya',
+        phoneNumber: '+91 98765-43210',
+      });
+    expect(dupArchivedRes.status).toBe(409);
+    expect(String(dupArchivedRes.body.error.message)).toMatch(/archived/i);
+
+    // Restoring returns contact to active list while preserving OPTED_OUT consent state
+    const restoreRes = await agent
+      .post(`/api/v1/contacts/${contactId}/restore`)
+      .set('X-CSRF-Token', csrfToken);
+    expect(restoreRes.status).toBe(200);
+    expect(restoreRes.body.data.contact.consentStatus).toBe('OPTED_OUT');
+    expect((await agent.get(`/api/v1/contacts/${contactId}`)).status).toBe(200);
   });
 
   it('imports valid CSV rows with UNKNOWN consent, flags formula injection/invalid numbers, enforces row caps, and neutralizes error CSV exports', async () => {
@@ -1025,7 +1144,7 @@ describe('Contacts Management, Tags, Consent & CSV Import APIs (Prompt 07/10)', 
     expect(direct.allEligible).toBe(true);
   });
 
-  it('deletes contacts cleanly with zero or multiple consent events while preserving immutable historical audit lookup', async () => {
+  it('archives contacts cleanly with zero or multiple consent events while preserving immutable historical audit lookup', async () => {
     const store = new InMemoryContactsPlatformStore();
     const authService = new AuthService({ repository: store, emailSender: new StubBrevoSender() });
     const contactsService = new ContactsService(store);
@@ -1082,28 +1201,33 @@ describe('Contacts Management, Tags, Consent & CSV Import APIs (Prompt 07/10)', 
       updatedAt: now,
     });
 
-    // Delete both contacts
-    const delZeroRes = await aliceAuth.agent
-      .delete(`/api/v1/contacts/${zeroEventId}`)
-      .set('X-CSRF-Token', aliceAuth.csrfToken);
-    expect(delZeroRes.status).toBe(200);
+    // Archive both contacts
+    const archiveZeroRes = await aliceAuth.agent
+      .post(`/api/v1/contacts/${zeroEventId}/archive`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken)
+      .send({ reason: 'Cleanup' });
+    expect(archiveZeroRes.status).toBe(200);
 
-    const delMultiRes = await aliceAuth.agent
-      .delete(`/api/v1/contacts/${multiEventContactId}`)
-      .set('X-CSRF-Token', aliceAuth.csrfToken);
-    expect(delMultiRes.status).toBe(200);
+    const archiveMultiRes = await aliceAuth.agent
+      .post(`/api/v1/contacts/${multiEventContactId}/archive`)
+      .set('X-CSRF-Token', aliceAuth.csrfToken)
+      .send({ reason: 'Cleanup' });
+    expect(archiveMultiRes.status).toBe(200);
 
-    // Contact itself no longer exists
-    const getDeletedRes = await aliceAuth.agent.get(`/api/v1/contacts/${multiEventContactId}`);
-    expect(getDeletedRes.status).toBe(404);
+    // Active contact lookup returns 404 while permanent contact + consent rows remain in DB
+    const getArchivedRes = await aliceAuth.agent.get(`/api/v1/contacts/${multiEventContactId}`);
+    expect(getArchivedRes.status).toBe(404);
+    expect(store.contacts.find((c) => c.id === multiEventContactId)?.archivedAt).toBeInstanceOf(
+      Date,
+    );
 
-    // Preserved consent history remains retrievable by original contactId after deletion
-    const historyAfterDelete = await aliceAuth.agent.get(
+    // Preserved consent history remains retrievable by original contactId after archiving
+    const historyAfterArchive = await aliceAuth.agent.get(
       `/api/v1/contacts/${multiEventContactId}/consent-history`,
     );
-    expect(historyAfterDelete.status).toBe(200);
-    expect(historyAfterDelete.body.data.events).toHaveLength(3);
-    expect(historyAfterDelete.body.data.events[0]).toMatchObject({
+    expect(historyAfterArchive.status).toBe(200);
+    expect(historyAfterArchive.body.data.events).toHaveLength(3);
+    expect(historyAfterArchive.body.data.events[0]).toMatchObject({
       contactId: multiEventContactId,
       contactPhoneE164: '+14155552690',
       contactNameSnapshot: 'Audit Retained Contact',

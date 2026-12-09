@@ -27,9 +27,14 @@ import {
   formatUserSafeActivitySummary,
   USER_VISIBLE_ACTIVITY_ACTIONS,
   type EmailChangeOtpRecord,
+  type InAppNotificationRecord,
   type NotificationPreferencesRecord,
   type PasswordChangeConsumeResult,
   type PasswordChangeOtpRecord,
+  type ProfileChangeConsumeResult,
+  type ProfileChangeOtpRecord,
+  type ProfileChangePendingPayload,
+  type ProfileChangeType,
   type UpdatePasswordAndSessionsInput,
   type UpdateUserProfileInput,
   type UpsertNotificationPreferencesInput,
@@ -59,6 +64,11 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
   public users: Array<
     AuthUserRecord & {
       displayName: string | null;
+      countryCode?: string | null;
+      phoneNumber?: string | null;
+      phoneE164?: string | null;
+      phoneVerified?: boolean;
+      phoneVerifiedAt?: Date | null;
       timezone: string;
       updatedAt: Date;
     }
@@ -75,6 +85,8 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
   public resetOtps: PasswordResetOtpRecord[] = [];
   public passwordChangeOtps: PasswordChangeOtpRecord[] = [];
   public emailChangeOtps: EmailChangeOtpRecord[] = [];
+  public profileChangeOtps: ProfileChangeOtpRecord[] = [];
+  public inAppNotifications: InAppNotificationRecord[] = [];
   public adminLoginOtps: AdminLoginOtpRecord[] = [];
 
   async findActiveUserByEmail(email: string): Promise<AuthUserRecord | null> {
@@ -257,7 +269,13 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
       accountStatus: user.accountStatus,
       fullName: user.fullName,
       displayName: user.displayName,
+      countryCode: user.countryCode ?? null,
+      phoneNumber: user.phoneNumber ?? null,
+      phoneE164: user.phoneE164 ?? null,
+      phoneVerified: Boolean(user.phoneVerified),
+      phoneVerifiedAt: user.phoneVerifiedAt ?? null,
       timezone: user.timezone,
+      hasPassword: user.passwordHash !== null,
       lastLoginAt: user.lastLoginAt,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
@@ -394,6 +412,8 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
     if (syncUpdate?.firebaseUid) {
       user.firebaseUid = syncUpdate.firebaseUid;
       user.authProvider = syncUpdate.authProvider ?? 'HYBRID';
+    } else if (input.newPasswordHash && user.firebaseUid) {
+      user.authProvider = 'HYBRID';
     }
     user.updatedAt = new Date();
 
@@ -835,6 +855,238 @@ class InMemoryUserDashboardStore implements AuthRepository, UserDashboardReposit
     const user = await this.findActiveUserById(params.userId);
     return { status: 'VERIFIED', user: user ?? undefined };
   }
+
+  async getPasswordChangeOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: PasswordChangeOtpRecord | null; recentCount: number }> {
+    return {
+      latest: await this.getLatestPasswordChangeOtp(userId),
+      recentCount: await this.countRecentPasswordChangeOtps(userId, since),
+    };
+  }
+
+  async getEmailChangeOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: EmailChangeOtpRecord | null; recentCount: number }> {
+    return {
+      latest: await this.getLatestEmailChangeOtp(userId),
+      recentCount: await this.countRecentEmailChangeOtps(userId, since),
+    };
+  }
+
+  async getProfileChangeOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: ProfileChangeOtpRecord | null; recentCount: number }> {
+    const list = this.profileChangeOtps.filter((o) => o.userId === userId);
+    const recentCount = this.profileChangeOtps.filter(
+      (o) => o.userId === userId && o.createdAt >= since && !o.invalidatedAt,
+    ).length;
+    return { latest: list[list.length - 1] ?? null, recentCount };
+  }
+
+  async issueProfileChangeOtp(params: {
+    userId: string;
+    changeType: ProfileChangeType;
+    pendingPayload: ProfileChangePendingPayload;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string> {
+    for (const existing of this.profileChangeOtps) {
+      if (existing.userId === params.userId && !existing.consumedAt && !existing.invalidatedAt) {
+        existing.invalidatedAt = new Date();
+      }
+    }
+    const id = crypto.randomUUID();
+    this.profileChangeOtps.push({
+      id,
+      userId: params.userId,
+      changeType: params.changeType,
+      pendingPayload: params.pendingPayload,
+      otpHash: params.otpHash,
+      attempts: 0,
+      maxAttempts: params.maxAttempts,
+      expiresAt: params.expiresAt,
+      consumedAt: null,
+      invalidatedAt: null,
+      createdAt: new Date(),
+    });
+    await this.recordAuditLog({
+      actorUserId: params.userId,
+      targetUserId: params.userId,
+      action: 'USER_PROFILE_CHANGE_OTP_REQUESTED',
+      entityType: 'PROFILE_CHANGE_OTP',
+      entityId: id,
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+      requestId: params.requestId,
+    });
+    return id;
+  }
+
+  async invalidateProfileChangeOtpById(otpId: string): Promise<void> {
+    const otp = this.profileChangeOtps.find((o) => o.id === otpId);
+    if (otp && !otp.consumedAt && !otp.invalidatedAt) {
+      otp.invalidatedAt = new Date();
+    }
+  }
+
+  async verifyProfileChangeOtpAndApply(input: {
+    userId: string;
+    verifyHash: (expectedHash: string, pendingPayload: ProfileChangePendingPayload) => boolean;
+    onVerifiedBeforeCommit?: (context: {
+      userId: string;
+      firebaseUid: string | null;
+      nextFullName: string;
+    }) => Promise<{ firebaseSyncPending?: boolean } | void>;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<ProfileChangeConsumeResult> {
+    const active = this.profileChangeOtps.filter(
+      (o) => o.userId === input.userId && !o.consumedAt && !o.invalidatedAt,
+    );
+    const otp = active[active.length - 1];
+    if (!otp) return { status: 'NOT_FOUND' };
+    if (otp.attempts >= otp.maxAttempts) return { status: 'TOO_MANY_ATTEMPTS' };
+    if (otp.expiresAt.getTime() <= Date.now()) return { status: 'EXPIRED' };
+
+    if (!input.verifyHash(otp.otpHash, otp.pendingPayload)) {
+      otp.attempts += 1;
+      if (otp.attempts >= otp.maxAttempts) {
+        otp.invalidatedAt = new Date();
+        return { status: 'TOO_MANY_ATTEMPTS' };
+      }
+      return { status: 'INVALID_CODE' };
+    }
+
+    const user = this.users.find((u) => u.id === input.userId && !u.deletedAt);
+    if (!user) return { status: 'NOT_FOUND' };
+
+    const previousFullName = user.fullName;
+    const previousPhoneE164 = user.phoneE164 ?? null;
+    const nextFullName = otp.pendingPayload.fullName?.trim() || user.fullName;
+    const syncResult = input.onVerifiedBeforeCommit
+      ? await input.onVerifiedBeforeCommit({
+          userId: user.id,
+          firebaseUid: user.firebaseUid ?? null,
+          nextFullName,
+        })
+      : undefined;
+
+    otp.consumedAt = new Date();
+    user.fullName = nextFullName;
+    if (otp.pendingPayload.displayName !== undefined) {
+      user.displayName = otp.pendingPayload.displayName;
+    }
+    if (otp.pendingPayload.timezone !== undefined) {
+      user.timezone = otp.pendingPayload.timezone;
+    }
+    if (otp.pendingPayload.phoneE164 !== undefined) {
+      user.countryCode = otp.pendingPayload.countryCode ?? null;
+      user.phoneNumber = otp.pendingPayload.phoneNumber ?? null;
+      user.phoneE164 = otp.pendingPayload.phoneE164 ?? null;
+      user.phoneVerified = Boolean(otp.pendingPayload.phoneE164);
+      user.phoneVerifiedAt = otp.pendingPayload.phoneE164 ? new Date() : null;
+    }
+    user.updatedAt = new Date();
+
+    await this.recordAuditLog({
+      actorUserId: input.userId,
+      targetUserId: input.userId,
+      action: 'USER_PROFILE_UPDATED',
+      entityType: 'USER_PROFILE',
+      entityId: input.userId,
+      metadata: {
+        otpVerified: true,
+        firebaseSyncPending: Boolean(syncResult?.firebaseSyncPending),
+      },
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      requestId: input.requestId,
+    });
+
+    const updatedProfile = (await this.getProfileByUserId(user.id))!;
+    return {
+      status: 'VERIFIED',
+      profile: updatedProfile,
+      previousFullName,
+      previousPhoneE164,
+      firebaseSyncPending: Boolean(syncResult?.firebaseSyncPending),
+    };
+  }
+
+  async listInAppNotifications(params: {
+    userId: string;
+    page: number;
+    pageSize: number;
+  }): Promise<
+    PaginatedResult<InAppNotificationRecord> & { totalPages: number; unreadCount: number }
+  > {
+    const owned = this.inAppNotifications
+      .filter((n) => n.userId === params.userId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    const unreadCount = owned.filter((n) => !n.isRead).length;
+    const totalCount = owned.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / params.pageSize));
+    const offset = (params.page - 1) * params.pageSize;
+    return {
+      items: owned.slice(offset, offset + params.pageSize),
+      totalCount,
+      page: params.page,
+      pageSize: params.pageSize,
+      totalPages,
+      unreadCount,
+    };
+  }
+
+  async markInAppNotificationRead(params: {
+    userId: string;
+    notificationId?: string;
+    markAll?: boolean;
+  }): Promise<number> {
+    let count = 0;
+    const now = new Date();
+    for (const item of this.inAppNotifications) {
+      if (item.userId !== params.userId || item.isRead) continue;
+      if (params.markAll || item.id === params.notificationId) {
+        item.isRead = true;
+        item.readAt = now;
+        count++;
+      }
+    }
+    return count;
+  }
+
+  async createInAppNotifications(
+    items: Array<{
+      userId: string;
+      category: string;
+      title: string;
+      message: string;
+      metadata?: Record<string, unknown>;
+    }>,
+  ): Promise<void> {
+    for (const item of items) {
+      this.inAppNotifications.unshift({
+        id: crypto.randomUUID(),
+        userId: item.userId,
+        category: item.category,
+        title: item.title,
+        message: item.message,
+        metadata: item.metadata ?? {},
+        isRead: false,
+        readAt: null,
+        createdAt: new Date(),
+      });
+    }
+  }
 }
 
 class SpyBrevoSender implements BrevoEmailSender {
@@ -1001,7 +1253,7 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
     expect(suspendedRes.status).toBe(403);
   });
 
-  it('allows updating fullName, displayName, and timezone while rejecting restricted fields and enforcing CSRF', async () => {
+  it('allows updating displayName and timezone directly, enforces email OTP for fullName/phone changes, and supports passwordless Google accounts', async () => {
     const store = new InMemoryUserDashboardStore();
     const brevo = new SpyBrevoSender();
     const authService = new AuthService({ repository: store, emailSender: brevo });
@@ -1018,7 +1270,7 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
     const { agent, csrfToken } = await loginAs(app, 'alice@example.com', 'StrongPass!123');
 
     const missingCsrf = await agent.patch('/api/v1/account/profile').send({
-      fullName: 'Alice Updated',
+      fullName: 'Alice Mercer',
       timezone: 'Asia/Kolkata',
     });
     expect(missingCsrf.status).toBe(403);
@@ -1027,7 +1279,7 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
       .patch('/api/v1/account/profile')
       .set('X-CSRF-Token', csrfToken)
       .send({
-        fullName: 'Alice Updated',
+        fullName: 'Alice Mercer',
         timezone: 'Asia/Kolkata',
         role: 'ADMIN',
       });
@@ -1035,31 +1287,145 @@ describe('User Dashboard & Account Management APIs (Prompt 05/10)', () => {
     expect(store.users.find((u) => u.id === alice.id)?.role).toBe('USER');
 
     const badTz = await agent.patch('/api/v1/account/profile').set('X-CSRF-Token', csrfToken).send({
-      fullName: 'Alice Updated',
+      fullName: 'Alice Mercer',
       timezone: 'Mars/Olympus',
     });
     expect(badTz.status).toBe(400);
 
+    // Direct fullName change via PATCH /account/profile is blocked without OTP verification
+    const blockedNameRes = await agent
+      .patch('/api/v1/account/profile')
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        fullName: 'Alice Bypass Attempt',
+        timezone: 'Asia/Kolkata',
+      });
+    expect(blockedNameRes.status).toBe(403);
+    expect(blockedNameRes.body.error.code).toBe('OTP_VERIFICATION_REQUIRED');
+
+    // Direct displayName + timezone update succeeds without changing fullName
     const updateRes = await agent
       .patch('/api/v1/account/profile')
       .set('X-CSRF-Token', csrfToken)
       .send({
-        fullName: 'Alice Mercer-Smith',
+        fullName: 'Alice Mercer',
         displayName: 'Ops Lead',
         timezone: 'Asia/Kolkata',
       });
     expect(updateRes.status).toBe(200);
     expect(updateRes.body.data).toMatchObject({
-      fullName: 'Alice Mercer-Smith',
+      fullName: 'Alice Mercer',
       displayName: 'Ops Lead',
       timezone: 'Asia/Kolkata',
       email: 'alice@example.com',
+      hasPassword: true,
     });
 
-    const getRes = await agent.get('/api/v1/account/profile');
-    expect(getRes.status).toBe(200);
-    expect(getRes.body.data.displayName).toBe('Ops Lead');
-    expect(getRes.body.data.timezone).toBe('Asia/Kolkata');
+    // Two-step OTP verification required & enforced for fullName + normalized E.164 phone update
+    const otpReqRes = await agent
+      .post('/api/v1/account/change-profile/request-otp')
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        fullName: 'Alice Mercer-Smith',
+        displayName: 'Ops Lead',
+        countryCode: '+1',
+        phoneNumber: '4155552671',
+        timezone: 'Asia/Kolkata',
+      });
+    expect(otpReqRes.status).toBe(200);
+    expect(otpReqRes.body.data.emailSent).toBe(true);
+
+    const profileOtpMail = [...brevo.sentEmails]
+      .reverse()
+      .find((m) => m.category === 'PROFILE_CHANGE_OTP');
+    expect(profileOtpMail).toBeTruthy();
+    const profileOtp = profileOtpMail!.textContent.match(/\b\d{6}\b/)![0];
+
+    const verifyProfileRes = await agent
+      .post('/api/v1/account/change-profile')
+      .set('X-CSRF-Token', csrfToken)
+      .send({ otp: profileOtp });
+    expect(verifyProfileRes.status).toBe(200);
+    expect(verifyProfileRes.body.data.profile).toMatchObject({
+      fullName: 'Alice Mercer-Smith',
+      displayName: 'Ops Lead',
+      phoneE164: '+14155552671',
+      phoneVerified: true,
+      timezone: 'Asia/Kolkata',
+    });
+    expect(brevo.sentEmails.some((m) => m.category === 'PROFILE_CHANGED_NOTICE')).toBe(true);
+
+    const notificationsRes = await agent.get('/api/v1/dashboard/notifications');
+    expect(notificationsRes.status).toBe(200);
+    expect(notificationsRes.body.data.unreadCount).toBe(1);
+
+    const markReadRes = await agent
+      .post('/api/v1/dashboard/notifications/read')
+      .set('X-CSRF-Token', csrfToken)
+      .send({ markAll: true });
+    expect(markReadRes.status).toBe(200);
+    expect(markReadRes.body.data.updatedCount).toBe(1);
+
+    // Passwordless Google-only account can set initial password without currentPassword via Brevo OTP
+    const googleUserId = crypto.randomUUID();
+    store.users.push({
+      id: googleUserId,
+      email: 'google.user@example.com',
+      passwordHash: null,
+      firebaseUid: 'fb-google-only-1',
+      authProvider: 'FIREBASE',
+      fullName: 'Google Only User',
+      displayName: null,
+      timezone: 'UTC',
+      role: 'USER',
+      accountStatus: ACCOUNT_STATUSES.APPROVED,
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      lastLoginAt: new Date(),
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const sessionToken = crypto.randomBytes(24).toString('hex');
+    const csrfGoogle = crypto.randomBytes(24).toString('hex');
+    const { hashOpaqueToken, hashCsrfToken } = await import('../src/utils/crypto');
+    await store.createSession({
+      userId: googleUserId,
+      tokenHash: hashOpaqueToken(sessionToken),
+      csrfTokenHash: hashCsrfToken(csrfGoogle),
+      idleExpiresAt: new Date(Date.now() + 3600_000),
+      expiresAt: new Date(Date.now() + 86400_000),
+    });
+
+    const googleAgent = request.agent(app);
+    const { SESSION_COOKIE_NAME } = await import('../src/middleware/sessionMiddleware');
+    googleAgent.jar.setCookie(`${SESSION_COOKIE_NAME}=${sessionToken}; Path=/`);
+    const googleProfileRes = await googleAgent.get('/api/v1/account/profile');
+    expect(googleProfileRes.status).toBe(200);
+    expect(googleProfileRes.body.data.hasPassword).toBe(false);
+
+    const reqSetPwdOtp = await googleAgent
+      .post('/api/v1/account/change-password/request-otp')
+      .set('X-CSRF-Token', csrfGoogle)
+      .send({});
+    expect(reqSetPwdOtp.status).toBe(200);
+    const pwdOtp = [...brevo.sentEmails]
+      .reverse()
+      .find((m) => m.category === 'PASSWORD_CHANGE_OTP' && m.toEmail === 'google.user@example.com')!
+      .textContent.match(/\b\d{6}\b/)![0];
+
+    const applySetPwd = await googleAgent
+      .post('/api/v1/account/change-password')
+      .set('X-CSRF-Token', csrfGoogle)
+      .send({
+        otp: pwdOtp,
+        newPassword: 'GoogleNowHasPassword!9',
+        confirmNewPassword: 'GoogleNowHasPassword!9',
+      });
+    expect(applySetPwd.status).toBe(200);
+    const updatedGoogleUser = store.users.find((u) => u.id === googleUserId)!;
+    expect(updatedGoogleUser.passwordHash).toBeTruthy();
+    expect(updatedGoogleUser.authProvider).toBe('HYBRID');
   });
 
   it('enforces two-step Brevo OTP verification before changing password, syncs Firebase with rollback recovery, revokes other sessions, and sends security email', async () => {

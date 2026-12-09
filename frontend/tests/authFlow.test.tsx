@@ -15,9 +15,12 @@ vi.mock('../src/integrations/firebaseClient', async (importOriginal) => {
     ...actual,
     firebaseClient: {
       isConfigured: vi.fn(() => false),
+      ensureInitialized: vi.fn(async () => true),
+      hasPendingGoogleRedirect: vi.fn(() => false),
       registerWithEmailPassword: vi.fn(),
       signInWithEmailPassword: vi.fn(),
       signInWithGoogle: vi.fn(),
+      consumeGoogleRedirectResult: vi.fn(async () => null),
       reauthenticateWithPassword: vi.fn(),
       refreshSessionAfterPasswordChange: vi.fn(),
       getCurrentIdToken: vi.fn(async () => null),
@@ -472,5 +475,64 @@ describe('Frontend Authentication & Protected Route Flows (Prompt 03/10 & 10B)',
     expect(
       await screen.findByRole('heading', { name: 'User Dashboard Overview' }),
     ).toBeInTheDocument();
+  });
+
+  it('shows calm status notice during Google redirect fallback, completes returning redirect, and clears session on logout failure', async () => {
+    const user = userEvent.setup();
+    mockedFirebaseClient.isConfigured.mockReturnValue(true);
+    mockedFirebaseClient.hasPendingGoogleRedirect.mockReturnValue(false);
+    mockedFirebaseClient.consumeGoogleRedirectResult.mockResolvedValue(null);
+    mockedFirebaseClient.signInWithGoogle.mockRejectedValueOnce(
+      new Error('Redirecting to Google Sign-In...'),
+    );
+
+    cleanup();
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Continue with Google' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Redirecting to Google Sign-In...');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Returning from Google OAuth redirect automatically completes backend sign-in
+    mockedFirebaseClient.hasPendingGoogleRedirect.mockReturnValueOnce(true);
+    mockedFirebaseClient.consumeGoogleRedirectResult.mockResolvedValueOnce({
+      uid: 'google-redirect-uid-1',
+      email: 'redirect.approved@example.com',
+      fullName: 'Redirect Approved User',
+      idToken: 'redirect-approved-token-12345',
+      rememberMe: true,
+    });
+    mockedAuthService.googleAuth.mockResolvedValueOnce({
+      authenticated: true,
+      user: {
+        id: 'u-redirect-approved',
+        email: 'redirect.approved@example.com',
+        fullName: 'Redirect Approved User',
+        role: 'USER',
+        accountStatus: 'APPROVED',
+        emailVerified: true,
+      },
+      csrfToken: 'redirect-csrf-token',
+    });
+
+    cleanup();
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    expect(
+      await screen.findByRole('heading', { name: 'User Dashboard Overview' }),
+    ).toBeInTheDocument();
+
+    // Even if backend logout fails (e.g. expired CSRF), client session & Firebase still sign out cleanly
+    mockedAuthService.logout.mockRejectedValueOnce(
+      new ApiClientError({ status: 403, code: 'FORBIDDEN', message: 'Expired CSRF' }),
+    );
+    const logoutButtons = screen.getAllByRole('button', { name: 'Logout' });
+    await user.click(logoutButtons[0]!);
+    await waitFor(() => {
+      expect(mockedFirebaseClient.signOut).toHaveBeenCalled();
+      expect(screen.getByRole('heading', { name: 'Sign in to your account' })).toBeInTheDocument();
+    });
   });
 });

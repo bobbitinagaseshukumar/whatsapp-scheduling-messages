@@ -82,18 +82,23 @@ export function UserOverviewPage() {
             <p className="mt-1 text-sm text-slate-600">
               Signed in as{' '}
               <span className="font-medium text-navy-900">{overview.profile.email}</span>. Your
-              personal workspace is active and ready for account management and upcoming WhatsApp
-              Business onboarding.
+              workspace is active for WhatsApp Business connectivity, contact consent, and automated
+              scheduling.
             </p>
           </div>
           <div className="flex flex-wrap gap-3">
+            <Link to={USER_ROUTES.MESSAGES_COMPOSE}>
+              <Button size="sm" rightIcon={<ArrowRight className="h-4 w-4" />}>
+                Compose Message
+              </Button>
+            </Link>
             <Link to={USER_ROUTES.ACCOUNT}>
               <Button variant="outline" size="sm">
                 Account Settings
               </Button>
             </Link>
             <Link to={USER_ROUTES.SECURITY}>
-              <Button size="sm" rightIcon={<ArrowRight className="h-4 w-4" />}>
+              <Button variant="outline" size="sm">
                 Security &amp; Sessions
               </Button>
             </Link>
@@ -109,9 +114,26 @@ export function UserOverviewPage() {
         <Card padding="sm">
           <div className="flex items-start justify-between">
             <div>
-              <p className="text-xs font-medium text-slate-500">Account Status</p>
-              <p className="mt-2 text-lg font-bold text-navy-900">Approved</p>
-              <p className="mt-1 text-xs text-brand-700">Email verified &amp; active</p>
+              <p className="text-xs font-medium text-slate-500">Sent / Failed Delivery</p>
+              <p className="mt-2 text-lg font-bold text-navy-900">
+                <span className="text-brand-700">
+                  {overview.workspaceMetrics.sentMessagesCount}
+                </span>{' '}
+                sent
+                {' · '}
+                <span className="text-rose-700">
+                  {overview.workspaceMetrics.failedMessagesCount}
+                </span>{' '}
+                failed
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                <Link
+                  to={USER_ROUTES.MESSAGES_SENT}
+                  className="font-medium text-brand-700 hover:underline"
+                >
+                  View permanent history &rarr;
+                </Link>
+              </p>
             </div>
             <span className="rounded-lg bg-brand-50 p-2 text-brand-600">
               <CheckCircle2 className="h-5 w-5" />
@@ -206,8 +228,8 @@ export function UserOverviewPage() {
         <div className="space-y-6 lg:col-span-2">
           <Card>
             <CardHeader
-              title="Account Setup & Onboarding Checklist"
-              description="Live status of your workspace preparation and upcoming Meta WhatsApp integration milestones."
+              title="Account Setup &amp; Workspace Checklist"
+              description="Live readiness across your approved workspace, WhatsApp Business connection, contacts, and scheduler."
             />
             <div className="space-y-3">
               {overview.setupChecklist.map((step) => (
@@ -231,7 +253,7 @@ export function UserOverviewPage() {
                         {step.completed ? (
                           <Badge tone="success">Complete</Badge>
                         ) : step.status === 'COMING_SOON' ? (
-                          <Badge tone="neutral">Coming Soon</Badge>
+                          <Badge tone="neutral">Restricted</Badge>
                         ) : (
                           <Badge tone="warning">Recommended</Badge>
                         )}
@@ -254,8 +276,8 @@ export function UserOverviewPage() {
 
           <Card>
             <CardHeader
-              title="Workspace Modules & Feature Availability"
-              description="Current availability across account tools and upcoming WhatsApp Cloud API features."
+              title="Workspace Modules &amp; Feature Availability"
+              description="Current availability across account tools, WhatsApp connectivity, contacts, and scheduling."
             />
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {overview.moduleReadiness.map((mod) => (
@@ -267,7 +289,7 @@ export function UserOverviewPage() {
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-sm font-semibold text-navy-900">{mod.title}</h4>
                       <Badge tone={mod.status === 'AVAILABLE' ? 'success' : 'neutral'}>
-                        {mod.status === 'AVAILABLE' ? 'Available' : 'Coming Soon'}
+                        {mod.status === 'AVAILABLE' ? 'Available' : 'Restricted'}
                       </Badge>
                     </div>
                     <p className="mt-1.5 text-xs text-slate-600">{mod.description}</p>

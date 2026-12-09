@@ -1,7 +1,11 @@
+import dns from 'node:dns';
 import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
 import { env } from '../config/env';
 import { AppError, IntegrationNotConfiguredError } from '../utils/appError';
 import { logger } from '../utils/logger';
+import { withTransientRetry } from '../utils/retry';
+
+dns.setDefaultResultOrder('ipv4first');
 
 const TENANT_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -28,24 +32,120 @@ function isLocalDatabaseUrl(databaseUrl: string): boolean {
   }
 }
 
+export function normalizePemCertificate(rawCa: string): string {
+  let normalized = rawCa.trim();
+  if (
+    (normalized.startsWith('"') && normalized.endsWith('"')) ||
+    (normalized.startsWith("'") && normalized.endsWith("'"))
+  ) {
+    normalized = normalized.slice(1, -1);
+  }
+  return normalized.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n').trim();
+}
+
+export function isPgTransientError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const errObj = error as { code?: unknown; message?: unknown };
+  const code = String(errObj.code ?? '').toUpperCase();
+
+  // Never retry permanent auth/permission/SQL syntax/constraint failures
+  if (
+    code === '28P01' ||
+    code === '28000' ||
+    code.startsWith('22') ||
+    code.startsWith('23') ||
+    code.startsWith('42')
+  ) {
+    return false;
+  }
+
+  if (
+    code === 'EAI_AGAIN' ||
+    code === 'ENOTFOUND' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNRESET' ||
+    code === 'ECONNREFUSED' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'EPIPE' ||
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03' ||
+    code === '08001' ||
+    code === '08006'
+  ) {
+    return true;
+  }
+
+  const msg = typeof errObj.message === 'string' ? errObj.message.toLowerCase() : '';
+  return (
+    msg.includes('eai_again') ||
+    msg.includes('enotfound') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnreset') ||
+    msg.includes('econnrefused') ||
+    msg.includes('connection terminated') ||
+    msg.includes('timeout')
+  );
+}
+
+export async function withPgTransientRetry<T>(
+  operation: () => Promise<T>,
+  label = 'PostgreSQL connection',
+): Promise<T> {
+  return withTransientRetry(operation, {
+    maxAttempts: 4,
+    baseDelayMs: 300,
+    maxDelayMs: 3_000,
+    jitterRatio: 0.25,
+    isRetryable: isPgTransientError,
+    onRetry: (attempt, error, delayMs) => {
+      logger.warn(`Retrying transient ${label} failure`, {
+        attempt,
+        delayMs,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
+}
+
 export function buildPgPoolSslConfig(
   databaseUrl: string,
   nodeEnv: string,
   sslCa?: string,
 ): { ca?: string; rejectUnauthorized: boolean } | undefined {
-  if (databaseUrl.includes('sslmode=disable') || isLocalDatabaseUrl(databaseUrl)) {
+  if (isLocalDatabaseUrl(databaseUrl)) {
+    return undefined;
+  }
+
+  if (nodeEnv !== 'production' && databaseUrl.includes('sslmode=disable')) {
     return undefined;
   }
 
   if (sslCa && sslCa.trim().length > 0) {
-    return { ca: sslCa.trim(), rejectUnauthorized: true };
+    return { ca: normalizePemCertificate(sslCa), rejectUnauthorized: true };
   }
 
-  if (nodeEnv === 'production' || databaseUrl.includes('supabase.')) {
+  if (nodeEnv === 'production') {
+    throw new IntegrationNotConfiguredError(
+      'DATABASE_SSL_CA for strict production PostgreSQL TLS certificate verification',
+    );
+  }
+
+  if (databaseUrl.includes('supabase.')) {
     return { rejectUnauthorized: false };
   }
 
   return undefined;
+}
+
+export async function closePgPool(): Promise<void> {
+  if (pool) {
+    const active = pool;
+    pool = null;
+    await active.end();
+  }
 }
 
 export function getPgPool(): Pool {

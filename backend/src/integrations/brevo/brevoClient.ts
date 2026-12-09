@@ -10,6 +10,8 @@ export type BrevoEmailCategory =
   | 'PASSWORD_CHANGED_NOTICE'
   | 'EMAIL_CHANGE_OTP'
   | 'EMAIL_CHANGED_NOTICE'
+  | 'PROFILE_CHANGE_OTP'
+  | 'PROFILE_CHANGED_NOTICE'
   | 'ADMIN_LOGIN_OTP'
   | 'NEW_APPROVAL_REQUEST_ALERT'
   | 'ACCOUNT_APPROVED'
@@ -17,6 +19,7 @@ export type BrevoEmailCategory =
   | 'ACCOUNT_SUSPENDED'
   | 'ACCOUNT_REACTIVATED'
   | 'SCHEDULE_CONFIRMATION'
+  | 'MESSAGE_DELIVERED_ALERT'
   | 'MESSAGE_FAILURE_ALERT'
   | 'SECURITY_ALERT';
 
@@ -33,10 +36,12 @@ export interface TransactionalEmailDeliveryResult {
   status: 'SENT' | 'FAILED' | 'NOT_CONFIGURED';
   messageId?: string;
   errorMessage?: string;
+  attemptCount?: number;
 }
 
 export interface BrevoEmailSender {
   sendEmail(request: TransactionalEmailRequest): Promise<TransactionalEmailDeliveryResult>;
+  warmSenderCache?(): Promise<void>;
 }
 
 export interface BrevoConfigStatus {
@@ -66,12 +71,14 @@ interface BrevoSendersApiResponse {
   }>;
 }
 
-const SENDER_CACHE_TTL_MS = 10 * 60_000;
+const SENDER_CACHE_TTL_MS = 60 * 60_000;
+const BREVO_SEND_TIMEOUT_MS = 5_000;
 
 export class BrevoHttpEmailSender implements BrevoEmailSender {
   private readonly apiEndpoint = 'https://api.brevo.com/v3/smtp/email';
   private readonly sendersEndpoint = 'https://api.brevo.com/v3/senders';
   private cachedSender: (BrevoSenderIdentity & { expiresAt: number }) | null = null;
+  private senderDiscoveryInFlight: Promise<BrevoSenderIdentity | null> | null = null;
 
   constructor(
     private readonly config: Pick<
@@ -79,6 +86,10 @@ export class BrevoHttpEmailSender implements BrevoEmailSender {
       'BREVO_API_KEY' | 'BREVO_SENDER_EMAIL' | 'BREVO_SENDER_NAME'
     > = env,
   ) {}
+
+  async warmSenderCache(): Promise<void> {
+    await this.resolveSender().catch(() => undefined);
+  }
 
   private async resolveSender(): Promise<BrevoSenderIdentity | null> {
     if (!this.config.BREVO_API_KEY) {
@@ -99,56 +110,66 @@ export class BrevoHttpEmailSender implements BrevoEmailSender {
       };
     }
 
-    try {
-      const response = await fetch(this.sendersEndpoint, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'api-key': this.config.BREVO_API_KEY,
-        },
-        signal: AbortSignal.timeout(8_000),
-      });
+    if (this.senderDiscoveryInFlight) {
+      return this.senderDiscoveryInFlight;
+    }
 
-      if (!response.ok) {
-        logger.warn('Failed to auto-discover verified Brevo sender identity', {
-          statusCode: response.status,
+    this.senderDiscoveryInFlight = (async () => {
+      try {
+        const response = await fetch(this.sendersEndpoint, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'api-key': this.config.BREVO_API_KEY!,
+          },
+          signal: AbortSignal.timeout(BREVO_SEND_TIMEOUT_MS),
+        });
+
+        if (!response.ok) {
+          logger.warn('Failed to auto-discover verified Brevo sender identity', {
+            statusCode: response.status,
+          });
+          return null;
+        }
+
+        const payload = (await response.json()) as BrevoSendersApiResponse;
+        const activeSenders = (payload.senders ?? []).filter(
+          (candidate): candidate is { email: string; name?: string; active: true } =>
+            Boolean(candidate.active) &&
+            typeof candidate.email === 'string' &&
+            candidate.email.trim().length > 0,
+        );
+
+        if (activeSenders.length === 0) {
+          logger.warn('No active verified senders found in Brevo account');
+          return null;
+        }
+
+        const preferred =
+          activeSenders.find((candidate) => /whatsapp/i.test(candidate.name ?? '')) ??
+          activeSenders[0]!;
+
+        const resolved: BrevoSenderIdentity = {
+          email: preferred.email.trim(),
+          name: this.config.BREVO_SENDER_NAME || preferred.name?.trim() || 'WhatsApp Scheduler',
+        };
+
+        this.cachedSender = {
+          ...resolved,
+          expiresAt: Date.now() + SENDER_CACHE_TTL_MS,
+        };
+        return resolved;
+      } catch (error) {
+        logger.warn('Brevo sender discovery request failed', {
+          error: error instanceof Error ? error.message : 'Unknown error',
         });
         return null;
+      } finally {
+        this.senderDiscoveryInFlight = null;
       }
+    })();
 
-      const payload = (await response.json()) as BrevoSendersApiResponse;
-      const activeSenders = (payload.senders ?? []).filter(
-        (candidate): candidate is { email: string; name?: string; active: true } =>
-          Boolean(candidate.active) &&
-          typeof candidate.email === 'string' &&
-          candidate.email.trim().length > 0,
-      );
-
-      if (activeSenders.length === 0) {
-        logger.warn('No active verified senders found in Brevo account');
-        return null;
-      }
-
-      const preferred =
-        activeSenders.find((candidate) => /whatsapp/i.test(candidate.name ?? '')) ??
-        activeSenders[0]!;
-
-      const resolved: BrevoSenderIdentity = {
-        email: preferred.email.trim(),
-        name: this.config.BREVO_SENDER_NAME || preferred.name?.trim() || 'WhatsApp Scheduler',
-      };
-
-      this.cachedSender = {
-        ...resolved,
-        expiresAt: Date.now() + SENDER_CACHE_TTL_MS,
-      };
-      return resolved;
-    } catch (error) {
-      logger.warn('Brevo sender discovery request failed', {
-        error: error instanceof Error ? error.message : 'Unknown error',
-      });
-      return null;
-    }
+    return this.senderDiscoveryInFlight;
   }
 
   async sendEmail(request: TransactionalEmailRequest): Promise<TransactionalEmailDeliveryResult> {
@@ -159,6 +180,7 @@ export class BrevoHttpEmailSender implements BrevoEmailSender {
       return {
         status: 'NOT_CONFIGURED',
         errorMessage: 'Brevo email service is not configured.',
+        attemptCount: 0,
       };
     }
 
@@ -171,78 +193,106 @@ export class BrevoHttpEmailSender implements BrevoEmailSender {
         status: 'NOT_CONFIGURED',
         errorMessage:
           'Brevo sender email is not configured and no active verified sender was found on the Brevo account.',
+        attemptCount: 0,
       };
     }
 
-    try {
-      const response = await fetch(this.apiEndpoint, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-          'api-key': this.config.BREVO_API_KEY,
-        },
-        body: JSON.stringify({
-          sender: {
-            name: sender.name,
-            email: sender.email,
-          },
-          to: [
-            {
-              email: request.toEmail,
-              ...(request.toName ? { name: request.toName } : {}),
-            },
-          ],
-          subject: request.subject,
-          htmlContent: request.htmlContent,
-          textContent: request.textContent,
-          tags: [request.category],
-        }),
-        signal: AbortSignal.timeout(10_000),
-      });
+    const maxAttempts = 2;
+    let lastError = 'Unknown Brevo transport failure';
 
-      if (!response.ok) {
-        if (!this.config.BREVO_SENDER_EMAIL) {
-          this.cachedSender = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await fetch(this.apiEndpoint, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'api-key': this.config.BREVO_API_KEY,
+          },
+          body: JSON.stringify({
+            sender: {
+              name: sender.name,
+              email: sender.email,
+            },
+            to: [
+              {
+                email: request.toEmail,
+                ...(request.toName ? { name: request.toName } : {}),
+              },
+            ],
+            subject: request.subject,
+            htmlContent: request.htmlContent,
+            textContent: request.textContent,
+            tags: [request.category],
+          }),
+          signal: AbortSignal.timeout(BREVO_SEND_TIMEOUT_MS),
+        });
+
+        if (!response.ok) {
+          if (
+            !this.config.BREVO_SENDER_EMAIL &&
+            (response.status === 400 || response.status === 401)
+          ) {
+            this.cachedSender = null;
+          }
+          const errorText = await response.text().catch(() => '');
+          lastError = `Brevo API error (${response.status})${errorText ? `: ${errorText.slice(0, 200)}` : ''}`;
+
+          if ((response.status >= 500 || response.status === 429) && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
+          }
+
+          logger.error('Brevo API rejected transactional email request', {
+            category: request.category,
+            statusCode: response.status,
+            attempt,
+          });
+          return {
+            status: 'FAILED',
+            errorMessage: lastError,
+            attemptCount: attempt,
+          };
         }
-        const errorText = await response.text().catch(() => '');
-        logger.error('Brevo API rejected transactional email request', {
+
+        const data = (await response.json()) as { messageId?: string };
+        if (!data.messageId) {
+          return {
+            status: 'FAILED',
+            errorMessage: 'Brevo API response did not include a confirmation messageId.',
+            attemptCount: attempt,
+          };
+        }
+
+        logger.info('Brevo transactional email accepted', {
           category: request.category,
-          statusCode: response.status,
+          messageId: data.messageId,
+          attempt,
         });
         return {
-          status: 'FAILED',
-          errorMessage: `Brevo API error (${response.status})${errorText ? `: ${errorText.slice(0, 200)}` : ''}`,
+          status: 'SENT',
+          messageId: data.messageId,
+          attemptCount: attempt,
         };
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : 'Unknown Brevo transport failure';
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
+        }
+        logger.error('Brevo transactional email request failed', {
+          category: request.category,
+          error: lastError,
+          attempt,
+        });
       }
-
-      const data = (await response.json()) as { messageId?: string };
-      if (!data.messageId) {
-        return {
-          status: 'FAILED',
-          errorMessage: 'Brevo API response did not include a confirmation messageId.',
-        };
-      }
-
-      logger.info('Brevo transactional email accepted', {
-        category: request.category,
-        messageId: data.messageId,
-      });
-      return {
-        status: 'SENT',
-        messageId: data.messageId,
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown Brevo transport failure';
-      logger.error('Brevo transactional email request failed', {
-        category: request.category,
-        error: message,
-      });
-      return {
-        status: 'FAILED',
-        errorMessage: message,
-      };
     }
+
+    return {
+      status: 'FAILED',
+      errorMessage: lastError,
+      attemptCount: maxAttempts,
+    };
   }
 }
 

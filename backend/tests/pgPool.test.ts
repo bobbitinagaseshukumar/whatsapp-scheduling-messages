@@ -1,9 +1,15 @@
 import { Pool, type PoolClient, type QueryResult } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { env } from '../src/config/env';
-import { buildPgPoolSslConfig, queryDbAsUser, withUserTransaction } from '../src/database/pgPool';
+import { env, parseEnv } from '../src/config/env';
+import {
+  buildPgPoolSslConfig,
+  isPgTransientError,
+  queryDbAsUser,
+  withPgTransientRetry,
+  withUserTransaction,
+} from '../src/database/pgPool';
 
-describe('pgPool transaction-local tenant RLS context helpers', () => {
+describe('pgPool transaction-local tenant RLS context & strict SSL helpers', () => {
   const originalDatabaseUrl = env.DATABASE_URL;
 
   afterEach(() => {
@@ -11,25 +17,72 @@ describe('pgPool transaction-local tenant RLS context helpers', () => {
     (env as { DATABASE_URL?: string }).DATABASE_URL = originalDatabaseUrl;
   });
 
-  it('builds Supabase-compatible SSL options in production unless DATABASE_SSL_CA or localhost is used', () => {
-    expect(
-      buildPgPoolSslConfig(
-        'postgresql://postgres.abc:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
-        'production',
-      ),
-    ).toEqual({ rejectUnauthorized: false });
+  it('requires DATABASE_SSL_CA for strict TLS in production while preserving local dev behavior', () => {
+    const remoteSupabase =
+      'postgresql://postgres.abc:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres';
+
+    expect(() => buildPgPoolSslConfig(remoteSupabase, 'production')).toThrow(/DATABASE_SSL_CA/);
+
+    expect(() =>
+      parseEnv({
+        NODE_ENV: 'production',
+        DATABASE_URL: remoteSupabase,
+        SESSION_SECRET: 's'.repeat(32),
+        CSRF_SECRET: 'c'.repeat(32),
+        WHATSAPP_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64),
+      }),
+    ).toThrow(/DATABASE_SSL_CA/);
 
     expect(
       buildPgPoolSslConfig(
-        'postgresql://postgres.abc:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres',
+        remoteSupabase,
         'production',
-        '---CA-CERT---',
+        '---BEGIN CERTIFICATE---\\nABC\\n---END CERTIFICATE---',
       ),
-    ).toEqual({ ca: '---CA-CERT---', rejectUnauthorized: true });
+    ).toEqual({
+      ca: '---BEGIN CERTIFICATE---\nABC\n---END CERTIFICATE---',
+      rejectUnauthorized: true,
+    });
+
+    expect(buildPgPoolSslConfig(remoteSupabase, 'development')).toEqual({
+      rejectUnauthorized: false,
+    });
 
     expect(buildPgPoolSslConfig('postgresql://user:pass@localhost:5432/test', 'production')).toBe(
       undefined,
     );
+  });
+
+  it('retries transient DNS/network errors with bounded backoff and never retries SQL/auth errors', async () => {
+    let transientCalls = 0;
+    const res = await withPgTransientRetry(async () => {
+      transientCalls++;
+      if (transientCalls < 3) {
+        const err = Object.assign(new Error('getaddrinfo EAI_AGAIN pooler.supabase.com'), {
+          code: 'EAI_AGAIN',
+        });
+        throw err;
+      }
+      return 'connected';
+    }, 'test lookup');
+    expect(res).toBe('connected');
+    expect(transientCalls).toBe(3);
+
+    expect(isPgTransientError(Object.assign(new Error('bad password'), { code: '28P01' }))).toBe(
+      false,
+    );
+    expect(isPgTransientError(Object.assign(new Error('syntax error'), { code: '42601' }))).toBe(
+      false,
+    );
+
+    let authCalls = 0;
+    await expect(
+      withPgTransientRetry(async () => {
+        authCalls++;
+        throw Object.assign(new Error('password authentication failed'), { code: '28P01' });
+      }, 'auth check'),
+    ).rejects.toThrow(/password authentication failed/);
+    expect(authCalls).toBe(1);
   });
 
   it('rejects non-UUID tenant identifiers before checking out a database connection', async () => {

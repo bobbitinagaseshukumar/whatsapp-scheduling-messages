@@ -1,6 +1,6 @@
 export type MessageType = 'TEMPLATE' | 'SESSION_TEXT';
 export type ScheduleMode = 'DRAFT' | 'NOW' | 'LATER';
-export type MessageTabView = 'compose' | 'scheduled' | 'drafts' | 'sent' | 'failed';
+export type MessageTabView = 'compose' | 'scheduled' | 'drafts' | 'sent' | 'failed' | 'history';
 export type ApiMessageListView = 'SCHEDULED' | 'DRAFTS' | 'SENT' | 'FAILED' | 'ALL';
 
 export type ScheduledMessageStatus =
@@ -162,4 +162,43 @@ export interface EditMessagePayload {
   scheduledDate?: string;
   scheduledTime?: string;
   timezone?: string;
+}
+
+export interface MessageStatusHistoryItem {
+  id: string;
+  previousStatus: string | null;
+  newStatus: string;
+  changeSource: string;
+  metaMessageId: string | null;
+  failureCode: string | null;
+  failureReason: string | null;
+  previousBody: string | null;
+  newBody: string | null;
+  previousScheduledForUtc: string | null;
+  newScheduledForUtc: string | null;
+  createdAt: string;
+}
+
+export interface MessageDeliveryAttemptItem {
+  id: string;
+  attemptNumber: number;
+  workerId: string;
+  outcome: string;
+  httpStatus: number | null;
+  metaMessageId: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  attemptedAt: string;
+}
+
+export interface SafeScheduledMessageDetailsItem extends SafeScheduledMessageItem {
+  statusHistory: MessageStatusHistoryItem[];
+  deliveryAttempts?: MessageDeliveryAttemptItem[];
+}
+
+export interface ListArchivedUserMessagesResponse {
+  messages: SafeScheduledMessageItem[];
+  drafts: SafeDraftCampaignItem[];
+  totalMessagesCount: number;
+  totalDraftsCount: number;
 }

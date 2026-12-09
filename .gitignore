@@ -51,3 +51,6 @@ temp/
 # Supabase CLI & Deno local caches
 supabase/.temp/
 deno.lock
+
+# Logical DB backup exports (never commit database snapshots)
+backups/

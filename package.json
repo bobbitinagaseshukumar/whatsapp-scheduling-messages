@@ -24,6 +24,7 @@
     "sync:edge": "node scripts/sync-edge-shared.mjs",
     "db:migrate": "npm --workspace=backend run db:migrate",
     "db:migrate:status": "npm --workspace=backend run db:migrate:status",
+    "db:backup": "npm --workspace=backend run db:backup",
     "verify:scheduler-pg": "npm --workspace=backend run verify:scheduler-pg",
     "verify": "npm run typecheck && npm run lint && npm run format:check && npm run test && npm run build"
   },

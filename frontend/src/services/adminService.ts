@@ -2,9 +2,14 @@ import { apiRequest } from '../api/client';
 import type {
   AdminActionResponse,
   AdminApprovalItem,
+  AdminArchivedApprovalItem,
+  AdminArchivedContactItem,
+  AdminArchivedCountResponse,
+  AdminArchivedMessageItem,
+  AdminArchivedUserItem,
   AdminAuditLogItem,
   AdminDashboardStats,
-  AdminDeleteCountResponse,
+  AdminNotificationsResponse,
   AdminScheduledMessageItem,
   AdminUserDetails,
   AdminUserListItem,
@@ -220,67 +225,103 @@ export const adminService = {
     return response.data;
   },
 
-  async deleteAuditLog(params: {
-    logId: string;
-    csrfToken?: string;
-  }): Promise<{ deletedLogId: string; message: string }> {
-    const response = await apiRequest<{ deletedLogId: string; message: string }>(
-      `/admin/audit-logs/${params.logId}`,
-      {
-        method: 'DELETE',
-        csrfToken: params.csrfToken,
-      },
+  async listArchivedApprovals(params: {
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<PaginatedAdminResponse<AdminArchivedApprovalItem>> {
+    const qs = buildQuery(params);
+    const response = await apiRequest<PaginatedAdminResponse<AdminArchivedApprovalItem>>(
+      `/admin/approvals/archived${qs}`,
     );
     return response.data;
   },
 
-  async purgeAuditLogs(params: {
-    action?: string;
-    olderThanDays?: number;
-    csrfToken?: string;
-  }): Promise<AdminDeleteCountResponse> {
-    const qs = buildQuery({ action: params.action, olderThanDays: params.olderThanDays });
-    const response = await apiRequest<AdminDeleteCountResponse>(`/admin/audit-logs${qs}`, {
-      method: 'DELETE',
-      csrfToken: params.csrfToken,
-    });
-    return response.data;
-  },
-
-  async deleteApproval(params: {
+  async archiveApproval(params: {
     approvalId: string;
+    reason?: string;
+    internalNote?: string;
     csrfToken?: string;
-  }): Promise<{ deletedApprovalId: string; message: string }> {
-    const response = await apiRequest<{ deletedApprovalId: string; message: string }>(
-      `/admin/approvals/${params.approvalId}`,
+  }): Promise<{ archivedApprovalId: string; message: string }> {
+    const response = await apiRequest<{ archivedApprovalId: string; message: string }>(
+      `/admin/approvals/${params.approvalId}/archive`,
       {
-        method: 'DELETE',
+        method: 'POST',
+        body: { reason: params.reason, internalNote: params.internalNote },
         csrfToken: params.csrfToken,
       },
     );
     return response.data;
   },
 
-  async purgeApprovals(params: {
+  async bulkArchiveApprovals(params: {
     status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL';
+    reason?: string;
     csrfToken?: string;
-  }): Promise<AdminDeleteCountResponse> {
-    const qs = buildQuery({ status: params.status });
-    const response = await apiRequest<AdminDeleteCountResponse>(`/admin/approvals${qs}`, {
-      method: 'DELETE',
+  }): Promise<AdminArchivedCountResponse> {
+    const response = await apiRequest<AdminArchivedCountResponse>(`/admin/approvals/archive-bulk`, {
+      method: 'POST',
+      body: { status: params.status, reason: params.reason },
       csrfToken: params.csrfToken,
     });
     return response.data;
   },
 
-  async deleteUser(params: {
-    userId: string;
+  async restoreApproval(params: {
+    approvalId: string;
+    internalNote?: string;
     csrfToken?: string;
-  }): Promise<{ deletedUserId: string; message: string }> {
-    const response = await apiRequest<{ deletedUserId: string; message: string }>(
-      `/admin/users/${params.userId}`,
+  }): Promise<{ restoredApprovalId: string; message: string }> {
+    const response = await apiRequest<{ restoredApprovalId: string; message: string }>(
+      `/admin/approvals/${params.approvalId}/restore`,
       {
-        method: 'DELETE',
+        method: 'POST',
+        body: { internalNote: params.internalNote },
+        csrfToken: params.csrfToken,
+      },
+    );
+    return response.data;
+  },
+
+  async listArchivedUsers(params: {
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<PaginatedAdminResponse<AdminArchivedUserItem>> {
+    const qs = buildQuery(params);
+    const response = await apiRequest<PaginatedAdminResponse<AdminArchivedUserItem>>(
+      `/admin/users/archived${qs}`,
+    );
+    return response.data;
+  },
+
+  async archiveUser(params: {
+    userId: string;
+    reason?: string;
+    internalNote?: string;
+    csrfToken?: string;
+  }): Promise<{ archivedUserId: string; message: string }> {
+    const response = await apiRequest<{ archivedUserId: string; message: string }>(
+      `/admin/users/${params.userId}/archive`,
+      {
+        method: 'POST',
+        body: { reason: params.reason, internalNote: params.internalNote },
+        csrfToken: params.csrfToken,
+      },
+    );
+    return response.data;
+  },
+
+  async restoreUser(params: {
+    userId: string;
+    internalNote?: string;
+    csrfToken?: string;
+  }): Promise<{ restoredUserId: string; message: string }> {
+    const response = await apiRequest<{ restoredUserId: string; message: string }>(
+      `/admin/users/${params.userId}/restore`,
+      {
+        method: 'POST',
+        body: { internalNote: params.internalNote },
         csrfToken: params.csrfToken,
       },
     );
@@ -301,35 +342,122 @@ export const adminService = {
     return response.data;
   },
 
-  async deleteMessage(params: {
+  async listArchivedMessages(params: {
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<PaginatedAdminResponse<AdminArchivedMessageItem>> {
+    const qs = buildQuery(params);
+    const response = await apiRequest<PaginatedAdminResponse<AdminArchivedMessageItem>>(
+      `/admin/messages/archived${qs}`,
+    );
+    return response.data;
+  },
+
+  async archiveMessage(params: {
     messageId: string;
+    reason?: string;
+    internalNote?: string;
     csrfToken?: string;
-  }): Promise<{ deletedMessageId: string; message: string }> {
-    const response = await apiRequest<{ deletedMessageId: string; message: string }>(
-      `/admin/messages/${params.messageId}`,
+  }): Promise<{ archivedMessageId: string; message: string }> {
+    const response = await apiRequest<{ archivedMessageId: string; message: string }>(
+      `/admin/messages/${params.messageId}/archive`,
       {
-        method: 'DELETE',
+        method: 'POST',
+        body: { reason: params.reason, internalNote: params.internalNote },
         csrfToken: params.csrfToken,
       },
     );
     return response.data;
   },
 
-  async purgeMessages(params: {
+  async bulkArchiveMessages(params: {
     status?: string;
     userId?: string;
     olderThanDays?: number;
+    reason?: string;
     csrfToken?: string;
-  }): Promise<AdminDeleteCountResponse> {
-    const qs = buildQuery({
-      status: params.status,
-      userId: params.userId,
-      olderThanDays: params.olderThanDays,
-    });
-    const response = await apiRequest<AdminDeleteCountResponse>(`/admin/messages${qs}`, {
-      method: 'DELETE',
+  }): Promise<AdminArchivedCountResponse> {
+    const response = await apiRequest<AdminArchivedCountResponse>(`/admin/messages/archive-bulk`, {
+      method: 'POST',
+      body: {
+        status: params.status ?? 'SENT',
+        userId: params.userId,
+        olderThanDays: params.olderThanDays,
+        reason: params.reason,
+      },
       csrfToken: params.csrfToken,
     });
+    return response.data;
+  },
+
+  async restoreMessage(params: {
+    messageId: string;
+    internalNote?: string;
+    csrfToken?: string;
+  }): Promise<{ restoredMessageId: string; message: string }> {
+    const response = await apiRequest<{ restoredMessageId: string; message: string }>(
+      `/admin/messages/${params.messageId}/restore`,
+      {
+        method: 'POST',
+        body: { internalNote: params.internalNote },
+        csrfToken: params.csrfToken,
+      },
+    );
+    return response.data;
+  },
+
+  async listArchivedContacts(params: {
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<PaginatedAdminResponse<AdminArchivedContactItem>> {
+    const qs = buildQuery(params);
+    const response = await apiRequest<PaginatedAdminResponse<AdminArchivedContactItem>>(
+      `/admin/contacts/archived${qs}`,
+    );
+    return response.data;
+  },
+
+  async archiveContact(params: {
+    contactId: string;
+    reason?: string;
+    csrfToken?: string;
+  }): Promise<{ contact: AdminArchivedContactItem; message: string }> {
+    const response = await apiRequest<{ contact: AdminArchivedContactItem; message: string }>(
+      `/admin/contacts/${params.contactId}/archive`,
+      {
+        method: 'POST',
+        body: { reason: params.reason },
+        csrfToken: params.csrfToken,
+      },
+    );
+    return response.data;
+  },
+
+  async restoreContact(params: {
+    contactId: string;
+    csrfToken?: string;
+  }): Promise<{ contact: AdminArchivedContactItem; message: string }> {
+    const response = await apiRequest<{ contact: AdminArchivedContactItem; message: string }>(
+      `/admin/contacts/${params.contactId}/restore`,
+      {
+        method: 'POST',
+        csrfToken: params.csrfToken,
+      },
+    );
+    return response.data;
+  },
+
+  async listNotifications(params: {
+    status?: 'ALL' | 'SENT' | 'FAILED' | 'NOT_CONFIGURED';
+    category?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<AdminNotificationsResponse> {
+    const qs = buildQuery(params);
+    const response = await apiRequest<AdminNotificationsResponse>(`/admin/notifications${qs}`);
     return response.data;
   },
 };

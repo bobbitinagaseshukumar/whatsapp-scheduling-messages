@@ -4,6 +4,17 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+          'firebase-vendor': ['firebase/app', 'firebase/auth'],
+          'query-vendor': ['@tanstack/react-query', 'lucide-react', 'zod'],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

@@ -5,6 +5,7 @@ import {
   AppError,
   ConflictError,
   IntegrationNotConfiguredError,
+  TooManyRequestsError,
   UnauthorizedError,
 } from '../../utils/appError';
 import { logger } from '../../utils/logger';
@@ -181,12 +182,17 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
         throw new UnauthorizedError('Authentication token has expired. Please sign in again.');
       }
       if (code === 'auth/user-disabled') {
-        throw new UnauthorizedError('This authentication account has been disabled.');
+        throw new AppError({
+          statusCode: 403,
+          code: 'ACCOUNT_DISABLED',
+          message: 'This authentication account has been disabled.',
+        });
       }
       if (
         code === 'auth/invalid-id-token' ||
         code === 'auth/argument-error' ||
-        code === 'auth/user-not-found'
+        code === 'auth/user-not-found' ||
+        code === 'auth/project-not-found'
       ) {
         throw new UnauthorizedError('Invalid Firebase authentication token.');
       }
@@ -381,9 +387,20 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
           errorMessage === 'INVALID_PASSWORD' ||
           errorMessage === 'EMAIL_NOT_FOUND' ||
           errorMessage === 'INVALID_LOGIN_CREDENTIALS' ||
-          errorMessage === 'USER_DISABLED'
+          errorMessage === 'USER_DISABLED' ||
+          errorMessage === 'INVALID_EMAIL'
         ) {
           return false;
+        }
+
+        if (errorMessage === 'TOO_MANY_ATTEMPTS_TRY_LATER') {
+          throw new TooManyRequestsError(
+            'Too many failed sign-in attempts. Please wait before trying again.',
+          );
+        }
+
+        if (errorMessage === 'OPERATION_NOT_ALLOWED') {
+          throw new IntegrationNotConfiguredError('Firebase Email/Password Sign-In');
         }
 
         const err = new Error(
@@ -396,6 +413,9 @@ export class FirebaseAdminAuthClient implements FirebaseAuthProvider {
         maxAttempts: 2,
         baseDelayMs: this.retryDelayMs,
         isRetryable: (err) => {
+          if (err instanceof AppError) {
+            return false;
+          }
           const status = (err as { statusCode?: number }).statusCode;
           return !status || status === 429 || status >= 500;
         },

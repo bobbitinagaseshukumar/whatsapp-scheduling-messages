@@ -1,10 +1,18 @@
-import { AlertTriangle, CalendarClock, FileText, MessageSquarePlus, Send } from 'lucide-react';
+import {
+  AlertTriangle,
+  CalendarClock,
+  FileText,
+  History,
+  MessageSquarePlus,
+  Send,
+} from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Badge, Card } from '../../components/common';
 import {
   DraftsTab,
   FailedMessagesTab,
   MessageComposer,
+  MessageHistoryTab,
   ScheduledMessagesTab,
   SentMessagesTab,
 } from '../../components/messages';
@@ -17,6 +25,7 @@ const TAB_ITEMS: Array<{ id: MessageTabView; label: string; icon: ReactNode }> =
   { id: 'drafts', label: 'Drafts', icon: <FileText className="h-4 w-4" /> },
   { id: 'sent', label: 'Sent Messages', icon: <Send className="h-4 w-4" /> },
   { id: 'failed', label: 'Failed Messages', icon: <AlertTriangle className="h-4 w-4" /> },
+  { id: 'history', label: 'Permanent History', icon: <History className="h-4 w-4" /> },
 ];
 
 export function MessagesPage({ initialTab = 'compose' }: { initialTab?: MessageTabView }) {
@@ -27,8 +36,14 @@ export function MessagesPage({ initialTab = 'compose' }: { initialTab?: MessageT
     setActiveTab(initialTab);
   }, [initialTab]);
 
-  // Keep live tab counts loaded cleanly across Messages subviews
-  const { data: countsQuery } = useMessagesList({ view: 'SCHEDULED', page: 1, pageSize: 1 });
+  // Share cached default query key with ScheduledMessagesTab to avoid duplicate initial API requests
+  const { data: countsQuery } = useMessagesList({
+    view: 'SCHEDULED',
+    status: 'ALL',
+    search: '',
+    page: 1,
+    pageSize: 20,
+  });
   const counts = countsQuery?.counts;
 
   const badgeCountForTab = (tabId: MessageTabView): number | null => {
@@ -129,6 +144,7 @@ export function MessagesPage({ initialTab = 'compose' }: { initialTab?: MessageT
       )}
       {activeTab === 'sent' && <SentMessagesTab />}
       {activeTab === 'failed' && <FailedMessagesTab />}
+      {activeTab === 'history' && <MessageHistoryTab />}
     </div>
   );
 }

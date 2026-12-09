@@ -5,9 +5,15 @@ import { Controller, useForm } from 'react-hook-form';
 import { ApiClientError } from '../../api/client';
 import { OtpInput, PasswordInput } from '../auth';
 import { Button, Card, CardHeader, Input } from '../common';
-import { useChangeUserEmail, useRequestChangeEmailOtp } from '../../hooks/useUserDashboard';
+import {
+  useChangeUserEmail,
+  useRequestChangeEmailOtp,
+  useUserProfile,
+} from '../../hooks/useUserDashboard';
 import {
   type ChangeEmailFormValues,
+  changeEmailPasswordlessSchema,
+  changeEmailPasswordlessStepOneSchema,
   changeEmailSchema,
   changeEmailStepOneSchema,
 } from '../../schemas/accountSchemas';
@@ -23,8 +29,16 @@ interface ChangeEmailCardProps {
 export function ChangeEmailCard({
   currentEmail,
   title = 'Change Login Email Address',
-  description = 'Confirm your password and verify a 6-digit OTP sent to your new email address before switching.',
+  description,
 }: ChangeEmailCardProps) {
+  const { data: profile } = useUserProfile();
+  const hasPassword = profile?.hasPassword ?? true;
+  const resolvedDescription =
+    description ??
+    (hasPassword
+      ? 'Confirm your password and verify a 6-digit OTP sent to your new email address before switching.'
+      : 'Verify a 6-digit OTP sent to your new email address before switching your Google-linked login email.');
+
   const requestEmailOtp = useRequestChangeEmailOtp();
   const changeEmail = useChangeUserEmail();
 
@@ -40,6 +54,14 @@ export function ChangeEmailCard({
     return () => window.clearInterval(timer);
   }, [cooldownSeconds]);
 
+  const activeSchema = otpChallenge
+    ? hasPassword
+      ? changeEmailSchema
+      : changeEmailPasswordlessSchema
+    : hasPassword
+      ? changeEmailStepOneSchema
+      : changeEmailPasswordlessStepOneSchema;
+
   const {
     control,
     register,
@@ -51,7 +73,7 @@ export function ChangeEmailCard({
     clearErrors,
     formState: { errors },
   } = useForm<ChangeEmailFormValues>({
-    resolver: zodResolver(otpChallenge ? changeEmailSchema : changeEmailStepOneSchema) as never,
+    resolver: zodResolver(activeSchema) as never,
     defaultValues: {
       currentPassword: '',
       newEmail: '',
@@ -132,7 +154,7 @@ export function ChangeEmailCard({
     <Card>
       <CardHeader
         title={title}
-        description={description}
+        description={resolvedDescription}
         actions={
           currentEmail ? (
             <span className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700">
@@ -169,14 +191,21 @@ export function ChangeEmailCard({
             )}
           />
 
-          <PasswordInput
-            label="Account password"
-            autoComplete="current-password"
-            placeholder="Confirm your current password"
-            disabled={Boolean(otpChallenge)}
-            error={errors.currentPassword?.message}
-            {...register('currentPassword')}
-          />
+          {hasPassword ? (
+            <PasswordInput
+              label="Account password"
+              autoComplete="current-password"
+              placeholder="Confirm your current password"
+              disabled={Boolean(otpChallenge)}
+              error={errors.currentPassword?.message}
+              {...register('currentPassword')}
+            />
+          ) : (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+              Google Sign-In account detected: email switch is confirmed via 6-digit OTP to the new
+              inbox.
+            </div>
+          )}
         </div>
 
         {otpChallenge && (

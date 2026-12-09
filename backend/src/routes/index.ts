@@ -9,6 +9,7 @@ import {
   type UserDashboardService,
 } from '../services/userDashboard.service';
 import { defaultWhatsAppService, type WhatsAppService } from '../services/whatsapp.service';
+import type { UserDashboardRepository } from '../repositories/userDashboard.repository';
 import { createAccountRouter } from './account.routes';
 import { createAdminRouter } from './admin.routes';
 import { createAuthRouter } from './auth.routes';
@@ -24,6 +25,7 @@ export function createApiRouter(deps?: {
   authService?: AuthService;
   adminService?: AdminService;
   userDashboardService?: UserDashboardService;
+  userDashboardRepository?: Pick<UserDashboardRepository, 'recordBrevoWebhookEvents'>;
   whatsappService?: WhatsAppService;
   contactsService?: ContactsService;
   messagesService?: MessagesService;
@@ -40,7 +42,7 @@ export function createApiRouter(deps?: {
   router.use('/health', healthRouter);
   router.use('/auth', createAuthRouter(authService));
   router.use('/admin', createAdminRouter({ adminService, authService }));
-  router.use('/dashboard', createDashboardRouter({ userDashboardService }));
+  router.use('/dashboard', createDashboardRouter({ userDashboardService, authService }));
   router.use('/account', createAccountRouter({ userDashboardService, authService }));
   router.use('/whatsapp', createWhatsAppRouter({ whatsappService, authService }));
   router.use('/contacts', createContactsRouter({ contactsService, authService }));
@@ -49,7 +51,14 @@ export function createApiRouter(deps?: {
     '/automation',
     createAutomationRouter({ messagesService, envConfig: deps?.envConfig }),
   );
-  router.use('/webhooks', createWebhooksRouter({ messagesService, envConfig: deps?.envConfig }));
+  router.use(
+    '/webhooks',
+    createWebhooksRouter({
+      messagesService,
+      envConfig: deps?.envConfig,
+      userDashboardRepository: deps?.userDashboardRepository,
+    }),
+  );
 
   // Feature routers to be registered in subsequent prompts:
   // - /notifications, /settings, /support (Prompt 10)

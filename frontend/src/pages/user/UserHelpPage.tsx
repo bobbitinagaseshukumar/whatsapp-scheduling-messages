@@ -31,13 +31,30 @@ export function UserHelpPage() {
 
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
             <div className="flex items-center justify-between gap-2">
-              <h4 className="text-sm font-semibold text-navy-900">WhatsApp Business Rollout</h4>
-              <Badge tone="neutral">Coming Soon</Badge>
+              <h4 className="text-sm font-semibold text-navy-900">WhatsApp Business Integration</h4>
+              <Badge
+                tone={
+                  overview?.workspaceMetrics.whatsappConnectionStatus === 'CONNECTED'
+                    ? 'success'
+                    : 'warning'
+                }
+              >
+                {overview?.workspaceMetrics.whatsappConnectionStatus === 'CONNECTED'
+                  ? 'Connected'
+                  : 'Not Connected'}
+              </Badge>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-slate-600">
-              Official Meta Embedded Signup and WhatsApp Business number onboarding will open in the
-              next phase. Make sure you have an active Meta Business portfolio and an eligible phone
-              number not registered on personal WhatsApp apps.
+              Official Meta Embedded Signup and WhatsApp Business messaging are available directly
+              from{' '}
+              <Link
+                to={USER_ROUTES.WHATSAPP}
+                className="font-semibold text-brand-700 hover:underline"
+              >
+                WhatsApp Connection
+              </Link>
+              . Ensure you have an active Meta Business portfolio and an eligible dedicated phone
+              number.
             </p>
           </div>
         </div>

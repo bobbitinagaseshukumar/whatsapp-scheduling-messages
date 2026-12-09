@@ -302,7 +302,7 @@ describe('WhatsApp Business Connection UI & Embedded Signup Flow (Prompt 06/10)'
     });
   });
 
-  it('allows navigating to /dashboard/whatsapp from the responsive user sidebar', async () => {
+  it('allows navigating to /dashboard/whatsapp from the responsive user sidebar with clear Not Connected badge', async () => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/dashboard/account');
     render(<App />);
@@ -313,5 +313,30 @@ describe('WhatsApp Business Connection UI & Embedded Signup Flow (Prompt 06/10)'
     expect(
       await screen.findByRole('heading', { name: 'Connect Your WhatsApp Business Account' }),
     ).toBeInTheDocument();
+    expect(screen.getByText('Not Connected')).toBeInTheDocument();
+  });
+
+  it('allows toggling clearly labeled development-only WhatsApp simulation preview without fake deliveries', async () => {
+    const user = userEvent.setup();
+    mockedWhatsAppService.getConnectionState.mockResolvedValue({
+      config: {
+        embeddedSignupReady: false,
+        encryptionReady: false,
+        appId: null,
+        configId: null,
+        graphApiVersion: 'v22.0',
+      },
+      connection: null,
+      connectionPolicy: { maxActiveConnectionsPerUser: 1 },
+    });
+
+    window.history.pushState({}, '', '/dashboard/whatsapp');
+    render(<App />);
+
+    const simBtn = await screen.findByRole('button', { name: 'Preview Dev Simulation' });
+    await user.click(simBtn);
+    expect(await screen.findByText('DEV SIMULATION — Not Real Meta Delivery')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Exit Dev Simulation' }));
+    expect(screen.queryByText('DEV SIMULATION — Not Real Meta Delivery')).not.toBeInTheDocument();
   });
 });

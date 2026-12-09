@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClientError } from '../api/client';
 import { firebaseClient } from '../integrations/firebaseClient';
 import { userDashboardService } from '../services/userDashboardService';
@@ -7,9 +7,11 @@ import type {
   ChangePasswordPayload,
   RequestChangeEmailOtpPayload,
   RequestChangePasswordOtpPayload,
+  RequestProfileChangeOtpPayload,
   UpdateNotificationPreferencesPayload,
   UpdateProfilePayload,
   UserActivityCategory,
+  VerifyProfileChangePayload,
 } from '../types/userDashboard';
 import { useAuth } from './useAuth';
 import { useToast } from './useToast';
@@ -29,6 +31,7 @@ export function useUserActivity(params: {
   return useQuery({
     queryKey: ['userDashboard', 'activity', params],
     queryFn: () => userDashboardService.getActivity(params),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -86,6 +89,85 @@ export function useUpdateUserProfile() {
   });
 }
 
+export function useRequestProfileChangeOtp() {
+  const { csrfToken } = useAuth();
+  const { showToast } = useToast();
+
+  return useMutation({
+    mutationFn: (payload: RequestProfileChangeOtpPayload) =>
+      userDashboardService.requestProfileChangeOtp(payload, csrfToken ?? ''),
+    onSuccess: (result) => {
+      showToast({
+        title: 'Verification code sent',
+        description: result.message,
+        tone: 'success',
+      });
+    },
+    onError: (error) => {
+      showToast({
+        title: 'Could not send verification OTP',
+        description:
+          error instanceof ApiClientError
+            ? error.message
+            : 'Please verify your profile inputs and try again.',
+        tone: 'error',
+      });
+    },
+  });
+}
+
+export function useVerifyProfileChangeOtp() {
+  const { csrfToken, refreshSession } = useAuth();
+  const { showToast } = useToast();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (payload: VerifyProfileChangePayload) =>
+      userDashboardService.verifyProfileChangeOtp(payload, csrfToken ?? ''),
+    onSuccess: async (result) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['userAccount', 'profile'] }),
+        queryClient.invalidateQueries({ queryKey: ['userDashboard'] }),
+        refreshSession(),
+      ]);
+      showToast({
+        title: 'Profile verified & updated',
+        description: result.message,
+        tone: 'success',
+      });
+    },
+    onError: (error) => {
+      showToast({
+        title: 'Profile verification failed',
+        description:
+          error instanceof ApiClientError ? error.message : 'Invalid or expired verification code.',
+        tone: 'error',
+      });
+    },
+  });
+}
+
+export function useInAppNotifications(params?: { page?: number; pageSize?: number }) {
+  return useQuery({
+    queryKey: ['userDashboard', 'notifications', params?.page ?? 1, params?.pageSize ?? 20],
+    queryFn: () => userDashboardService.listNotifications(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useMarkInAppNotificationsRead() {
+  const { csrfToken } = useAuth();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (payload: { notificationId?: string; markAll?: boolean }) =>
+      userDashboardService.markNotificationsRead(payload, csrfToken ?? ''),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['userDashboard', 'notifications'] });
+    },
+  });
+}
+
 export function useRequestChangePasswordOtp() {
   const { csrfToken } = useAuth();
   const { showToast } = useToast();
@@ -93,7 +175,7 @@ export function useRequestChangePasswordOtp() {
   return useMutation({
     mutationFn: async (payload: RequestChangePasswordOtpPayload) => {
       let reauthHeaders: Record<string, string> | undefined;
-      if (firebaseClient.isConfigured()) {
+      if (firebaseClient.isConfigured() && payload.currentPassword.trim().length > 0) {
         const freshToken = await firebaseClient.reauthenticateWithPassword(payload.currentPassword);
         if (freshToken) {
           reauthHeaders = { Authorization: `Bearer ${freshToken}` };
@@ -134,7 +216,7 @@ export function useChangeUserPassword() {
   return useMutation({
     mutationFn: async (payload: ChangePasswordPayload) => {
       let reauthHeaders: Record<string, string> | undefined;
-      if (firebaseClient.isConfigured()) {
+      if (firebaseClient.isConfigured() && payload.currentPassword.trim().length > 0) {
         const freshToken = await firebaseClient.reauthenticateWithPassword(payload.currentPassword);
         if (freshToken) {
           reauthHeaders = { Authorization: `Bearer ${freshToken}` };
@@ -153,6 +235,7 @@ export function useChangeUserPassword() {
         });
       }
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['userAccount', 'profile'] }),
         queryClient.invalidateQueries({ queryKey: ['userAccount', 'sessions'] }),
         queryClient.invalidateQueries({ queryKey: ['userDashboard'] }),
       ]);
@@ -180,7 +263,7 @@ export function useChangeUserPassword() {
 async function buildFirebaseReauthHeaders(
   currentPassword: string,
 ): Promise<Record<string, string> | undefined> {
-  if (!firebaseClient.isConfigured()) {
+  if (!firebaseClient.isConfigured() || currentPassword.trim().length === 0) {
     return undefined;
   }
   const freshToken = await firebaseClient.reauthenticateWithPassword(currentPassword);

@@ -72,6 +72,8 @@ export function WhatsAppConnectionPage() {
   const [connectingStage, setConnectingStage] = useState<string | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<ConnectionFeedbackBanner | null>(null);
   const [disconnectModalOpen, setDisconnectModalOpen] = useState(false);
+  const [devSimulatedConnected, setDevSimulatedConnected] = useState(false);
+  const isDevEnvironment = import.meta.env.DEV;
 
   const isConnecting =
     Boolean(connectingStage) || initiateMutation.isPending || completeMutation.isPending;
@@ -347,6 +349,36 @@ export function WhatsAppConnectionPage() {
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
+      {isDevEnvironment && devSimulatedConnected && (
+        <Card className="border-amber-300 bg-amber-50/70">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="warning">DEV SIMULATION — Not Real Meta Delivery</Badge>
+                <Badge tone="neutral">Simulated Preview Only</Badge>
+              </div>
+              <h3 className="text-base font-bold text-navy-900">
+                Simulated WhatsApp Business Preview (Development Only)
+              </h3>
+              <p className="text-xs text-amber-900">
+                Sample Phone: <span className="font-mono font-semibold">+1 555 010 9988</span> ·
+                Sample WABA: <span className="font-mono">SIM-DEV-WABA</span>. This development
+                preview does not connect to Meta Cloud API and cannot send or simulate actual
+                WhatsApp message deliveries.
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setDevSimulatedConnected(false)}
+            >
+              Exit Dev Simulation
+            </Button>
+          </div>
+        </Card>
+      )}
+
       <Card>
         <div className="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-3">
@@ -354,7 +386,10 @@ export function WhatsAppConnectionPage() {
               <Smartphone className="h-6 w-6" />
             </span>
             <div>
-              <Badge tone="info">Official Meta Cloud API</Badge>
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="warning">Not Connected</Badge>
+                <Badge tone="info">Official Meta Cloud API</Badge>
+              </div>
               <h2 className="mt-2 text-2xl font-bold tracking-tight text-navy-900">
                 Connect Your WhatsApp Business Account
               </h2>
@@ -424,14 +459,26 @@ export function WhatsAppConnectionPage() {
             {' · '}
             Policy: 1 active connection per approved account
           </p>
-          <Button
-            type="button"
-            isLoading={isConnecting}
-            disabled={isConnecting || !config.embeddedSignupReady}
-            onClick={() => void handleConnectClick()}
-          >
-            Connect WhatsApp Business
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isDevEnvironment && !config.embeddedSignupReady && !devSimulatedConnected && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setDevSimulatedConnected(true)}
+              >
+                Preview Dev Simulation
+              </Button>
+            )}
+            <Button
+              type="button"
+              isLoading={isConnecting}
+              disabled={isConnecting || !config.embeddedSignupReady}
+              onClick={() => void handleConnectClick()}
+            >
+              Connect WhatsApp Business
+            </Button>
+          </div>
         </div>
       </Card>
 

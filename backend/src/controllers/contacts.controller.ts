@@ -2,10 +2,12 @@ import type { NextFunction, Request, Response } from 'express';
 import { defaultContactsService, type ContactsService } from '../services/contacts.service';
 import { getRequestMeta } from '../utils/cookies';
 import type {
+  ArchiveContactBody,
   AssignContactTagsBody,
   CheckRecipientEligibilityBody,
   CreateContactBody,
   ImportContactsBody,
+  ListArchivedContactsQuery,
   ListConsentEventsQuery,
   ListContactsQuery,
   OptInConsentBody,
@@ -22,6 +24,20 @@ export function createContactsController(
       try {
         const query = req.query as unknown as ListContactsQuery;
         const result = await contactsService.listContacts(req.actor!.userId, query);
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listArchivedContacts: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const query = req.query as unknown as ListArchivedContactsQuery;
+        const result = await contactsService.listArchivedContacts(req.actor!.userId, query);
         res.status(200).json({ success: true, data: result });
       } catch (error) {
         next(error);
@@ -67,9 +83,24 @@ export function createContactsController(
       }
     },
 
-    deleteContact: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    archiveContact: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
       try {
-        const result = await contactsService.deleteContact(
+        const body = (req.body ?? {}) as ArchiveContactBody;
+        const result = await contactsService.archiveContact(
+          req.actor!.userId,
+          req.params.contactId,
+          body,
+          getRequestMeta(req),
+        );
+        res.status(200).json({ success: true, data: result });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    restoreContact: async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const result = await contactsService.restoreContact(
           req.actor!.userId,
           req.params.contactId,
           getRequestMeta(req),

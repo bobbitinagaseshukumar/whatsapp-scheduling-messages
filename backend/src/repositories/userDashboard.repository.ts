@@ -13,6 +13,7 @@ export const USER_VISIBLE_ACTIVITY_ACTIONS = [
   'USER_LOGGED_OUT',
   'USER_PASSWORD_RESET_COMPLETED',
   'USER_PROFILE_UPDATED',
+  'USER_PROFILE_CHANGE_OTP_REQUESTED',
   'USER_PASSWORD_CHANGE_OTP_REQUESTED',
   'USER_PASSWORD_CHANGED',
   'USER_EMAIL_CHANGE_OTP_REQUESTED',
@@ -51,6 +52,7 @@ const ACTIVITY_CATEGORY_BY_ACTION: Record<string, UserActivityCategory> = {
   USER_REGISTERED: 'ACCOUNT',
   USER_EMAIL_VERIFIED: 'ACCOUNT',
   USER_PROFILE_UPDATED: 'ACCOUNT',
+  USER_PROFILE_CHANGE_OTP_REQUESTED: 'SECURITY',
   USER_NOTIFICATION_PREFERENCES_UPDATED: 'ACCOUNT',
   WHATSAPP_CONNECTION_INITIATED: 'ACCOUNT',
   WHATSAPP_AUTHORIZATION_COMPLETED: 'ACCOUNT',
@@ -103,6 +105,8 @@ export function formatUserSafeActivitySummary(
       return { category, summary: 'Completed password reset via email recovery code' };
     case 'USER_PROFILE_UPDATED':
       return { category, summary: 'Updated profile details or timezone preferences' };
+    case 'USER_PROFILE_CHANGE_OTP_REQUESTED':
+      return { category, summary: 'Requested an email verification OTP for profile update' };
     case 'USER_PASSWORD_CHANGE_OTP_REQUESTED':
       return { category, summary: 'Requested an email verification OTP to change password' };
     case 'USER_PASSWORD_CHANGED':
@@ -194,7 +198,13 @@ export interface UserProfileRecord {
   accountStatus: AccountStatus;
   fullName: string;
   displayName: string | null;
+  countryCode: string | null;
+  phoneNumber: string | null;
+  phoneE164: string | null;
+  phoneVerified: boolean;
+  phoneVerifiedAt: Date | null;
   timezone: string;
+  hasPassword: boolean;
   lastLoginAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
@@ -322,6 +332,52 @@ export interface UpsertNotificationPreferencesInput {
   emailScheduleReminders?: boolean;
 }
 
+export type ProfileChangeType =
+  'FULL_NAME_CHANGE' | 'PHONE_CHANGE' | 'PASSWORD_SET' | 'SENSITIVE_PROFILE_CHANGE';
+
+export interface ProfileChangePendingPayload {
+  fullName?: string;
+  displayName?: string | null;
+  countryCode?: string | null;
+  phoneNumber?: string | null;
+  phoneE164?: string | null;
+  timezone?: string;
+}
+
+export interface ProfileChangeOtpRecord {
+  id: string;
+  userId: string;
+  changeType: ProfileChangeType;
+  pendingPayload: ProfileChangePendingPayload;
+  otpHash: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: Date;
+  consumedAt: Date | null;
+  invalidatedAt: Date | null;
+  createdAt: Date;
+}
+
+export interface ProfileChangeConsumeResult {
+  status: PasswordChangeConsumeStatus;
+  profile?: UserProfileRecord;
+  previousFullName?: string;
+  previousPhoneE164?: string | null;
+  firebaseSyncPending?: boolean;
+}
+
+export interface InAppNotificationRecord {
+  id: string;
+  userId: string;
+  category: string;
+  title: string;
+  message: string;
+  metadata: Record<string, unknown>;
+  isRead: boolean;
+  readAt: Date | null;
+  createdAt: Date;
+}
+
 export interface UserDashboardRepository {
   getProfileByUserId(userId: string): Promise<UserProfileRecord | null>;
   updateProfile(input: UpdateUserProfileInput, audit: AuditLogInput): Promise<UserProfileRecord>;
@@ -378,6 +434,15 @@ export interface UserDashboardRepository {
   }): Promise<PaginatedResult<UserActivityRecord> & { totalPages: number }>;
   recordAuditLog(input: AuditLogInput): Promise<void>;
   recordEmailDelivery(input: EmailDeliveryLogInput): Promise<void>;
+  hasEmailDeliveryByDedupeKey?(dedupeKey: string): Promise<boolean>;
+  recordBrevoWebhookEvents?(
+    events: Array<{
+      providerMessageId: string;
+      eventStatus: string;
+      occurredAt: Date;
+      eventKey?: string;
+    }>,
+  ): Promise<number>;
   getWhatsAppConnectionSummary?(userId: string): Promise<{
     status: 'CONNECTED' | 'EXPIRED' | 'ERROR';
     displayPhoneNumber: string;
@@ -388,6 +453,63 @@ export interface UserDashboardRepository {
     sent: number;
     failed: number;
   }>;
+  getPasswordChangeOtpState?(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: PasswordChangeOtpRecord | null; recentCount: number }>;
+  getEmailChangeOtpState?(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: EmailChangeOtpRecord | null; recentCount: number }>;
+  getProfileChangeOtpState?(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: ProfileChangeOtpRecord | null; recentCount: number }>;
+  issueProfileChangeOtp?(params: {
+    userId: string;
+    changeType: ProfileChangeType;
+    pendingPayload: ProfileChangePendingPayload;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string>;
+  invalidateProfileChangeOtpById?(otpId: string): Promise<void>;
+  verifyProfileChangeOtpAndApply?(input: {
+    userId: string;
+    verifyHash: (expectedHash: string, pendingPayload: ProfileChangePendingPayload) => boolean;
+    onVerifiedBeforeCommit?: (context: {
+      userId: string;
+      firebaseUid: string | null;
+      nextFullName: string;
+    }) => Promise<{ firebaseSyncPending?: boolean } | void>;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<ProfileChangeConsumeResult>;
+  listInAppNotifications?(params: {
+    userId: string;
+    page: number;
+    pageSize: number;
+  }): Promise<
+    PaginatedResult<InAppNotificationRecord> & { totalPages: number; unreadCount: number }
+  >;
+  markInAppNotificationRead?(params: {
+    userId: string;
+    notificationId?: string;
+    markAll?: boolean;
+  }): Promise<number>;
+  createInAppNotifications?(
+    items: Array<{
+      userId: string;
+      category: string;
+      title: string;
+      message: string;
+      metadata?: Record<string, unknown>;
+    }>,
+  ): Promise<void>;
 }
 
 interface ProfileRow {
@@ -399,7 +521,13 @@ interface ProfileRow {
   account_status: AccountStatus;
   full_name: string;
   display_name: string | null;
+  country_code: string | null;
+  phone_number: string | null;
+  phone_e164: string | null;
+  phone_verified: boolean;
+  phone_verified_at: Date | null;
   timezone: string;
+  has_password: boolean;
   last_login_at: Date | null;
   created_at: Date;
   updated_at: Date;
@@ -452,7 +580,13 @@ function mapProfileRow(row: ProfileRow): UserProfileRecord {
     accountStatus: row.account_status,
     fullName: row.full_name,
     displayName: row.display_name,
+    countryCode: row.country_code,
+    phoneNumber: row.phone_number,
+    phoneE164: row.phone_e164,
+    phoneVerified: Boolean(row.phone_verified),
+    phoneVerifiedAt: row.phone_verified_at,
     timezone: row.timezone,
+    hasPassword: Boolean(row.has_password),
     lastLoginAt: row.last_login_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -524,7 +658,13 @@ const PROFILE_SELECT_SQL = `
     u.account_status,
     p.full_name,
     p.display_name,
+    p.country_code,
+    p.phone_number,
+    p.phone_e164,
+    COALESCE(p.phone_verified, FALSE) AS phone_verified,
+    p.phone_verified_at,
     p.timezone,
+    (u.password_hash IS NOT NULL) AS has_password,
     u.last_login_at,
     u.created_at,
     p.updated_at
@@ -604,7 +744,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         u.account_status
       FROM users u
       JOIN user_profiles p ON p.user_id = u.id
-      WHERE u.id = $1 AND u.deleted_at IS NULL
+      WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
       LIMIT 1
       `,
       [userId],
@@ -768,7 +908,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         `SELECT u.id AS user_id, u.email::text AS email, p.full_name, u.password_hash, u.firebase_uid, u.account_status
          FROM users u
          JOIN user_profiles p ON p.user_id = u.id
-         WHERE u.id = $1 AND u.deleted_at IS NULL
+         WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
          LIMIT 1`,
         [input.userId],
       );
@@ -791,6 +931,10 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         ? await input.onVerifiedBeforeCommit(currentCreds)
         : undefined;
 
+      const resolvedAuthProvider =
+        syncUpdate?.authProvider ??
+        (input.newPasswordHash && currentCreds.firebaseUid ? 'HYBRID' : null);
+
       await client.query(`UPDATE password_change_otps SET consumed_at = NOW() WHERE id = $1`, [
         otpRow.id,
       ]);
@@ -800,12 +944,12 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
          SET password_hash = COALESCE($2, password_hash),
              firebase_uid = COALESCE($3, firebase_uid),
              auth_provider = COALESCE($4, auth_provider)
-         WHERE id = $1 AND deleted_at IS NULL`,
+         WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL`,
         [
           input.userId,
           input.newPasswordHash,
           syncUpdate?.firebaseUid ?? null,
-          syncUpdate?.authProvider ?? null,
+          resolvedAuthProvider,
         ],
       );
 
@@ -844,7 +988,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
     const res = await queryDb<{ id: string }>(
       `SELECT id
        FROM users
-       WHERE email = $1 AND id <> $2 AND deleted_at IS NULL
+       WHERE email = $1 AND id <> $2 AND archived_at IS NULL AND deleted_at IS NULL
        LIMIT 1`,
       [email, excludeUserId],
     );
@@ -996,7 +1140,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
       }
 
       const duplicateCheck = await client.query<{ id: string }>(
-        `SELECT id FROM users WHERE email = $1 AND id <> $2 AND deleted_at IS NULL LIMIT 1`,
+        `SELECT id FROM users WHERE email = $1 AND id <> $2 AND archived_at IS NULL AND deleted_at IS NULL LIMIT 1`,
         [input.newEmail, input.userId],
       );
       if (duplicateCheck.rows.length > 0) {
@@ -1007,7 +1151,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         `SELECT u.id AS user_id, u.email::text AS email, p.full_name, u.password_hash, u.firebase_uid, u.account_status
          FROM users u
          JOIN user_profiles p ON p.user_id = u.id
-         WHERE u.id = $1 AND u.deleted_at IS NULL
+         WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
          LIMIT 1`,
         [input.userId],
       );
@@ -1041,7 +1185,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
              email_verified_at = NOW(),
              firebase_uid = COALESCE($3, firebase_uid),
              auth_provider = COALESCE($4, auth_provider)
-         WHERE id = $1 AND deleted_at IS NULL`,
+         WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL`,
         [
           input.userId,
           input.newEmail,
@@ -1390,9 +1534,14 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         provider,
         provider_message_id,
         status,
-        error_message
+        error_message,
+        related_entity_type,
+        related_entity_id,
+        attempt_count,
+        dedupe_key
       )
-      VALUES ($1, $2, $3, 'brevo', $4, $5, $6)
+      VALUES ($1, $2, $3, 'brevo', $4, $5, $6, $7, $8, $9, $10)
+      ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
       `,
       [
         input.userId ?? null,
@@ -1401,6 +1550,10 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         input.providerMessageId ?? null,
         input.status,
         input.errorMessage ?? null,
+        input.relatedEntityType ?? null,
+        input.relatedEntityId ?? null,
+        input.attemptCount ?? 1,
+        input.dedupeKey ?? null,
       ],
     );
   }
@@ -1451,6 +1604,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
       FROM contacts
       WHERE user_id = $1
         AND is_active = TRUE
+        AND archived_at IS NULL
       `,
       [userId],
     );
@@ -1475,6 +1629,7 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
         COUNT(*) FILTER (WHERE status = 'FAILED')::text AS failed_count
       FROM scheduled_messages
       WHERE user_id = $1
+        AND archived_at IS NULL
       `,
       [userId],
     );
@@ -1484,6 +1639,588 @@ export class PgUserDashboardRepository implements UserDashboardRepository {
       sent: Number(row?.sent_count ?? 0),
       failed: Number(row?.failed_count ?? 0),
     };
+  }
+
+  async getPasswordChangeOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: PasswordChangeOtpRecord | null; recentCount: number }> {
+    const res = await queryDb<{
+      id: string | null;
+      user_id: string | null;
+      otp_hash: string | null;
+      attempts: number | null;
+      max_attempts: number | null;
+      expires_at: Date | null;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date | null;
+      recent_count: number;
+    }>(
+      `WITH latest AS (
+         SELECT id, user_id, otp_hash, attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
+         FROM password_change_otps
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ),
+       recent AS (
+         SELECT COUNT(*)::int AS recent_count
+         FROM password_change_otps
+         WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL
+       )
+       SELECT l.id, l.user_id, l.otp_hash, l.attempts, l.max_attempts, l.expires_at, l.consumed_at, l.invalidated_at, l.created_at, r.recent_count
+       FROM recent r
+       LEFT JOIN latest l ON TRUE`,
+      [userId, since],
+    );
+    const row = res.rows[0];
+    return {
+      latest:
+        row?.id && row.user_id && row.otp_hash && row.expires_at && row.created_at
+          ? {
+              id: row.id,
+              userId: row.user_id,
+              otpHash: row.otp_hash,
+              attempts: row.attempts ?? 0,
+              maxAttempts: row.max_attempts ?? 5,
+              expiresAt: row.expires_at,
+              consumedAt: row.consumed_at,
+              invalidatedAt: row.invalidated_at,
+              createdAt: row.created_at,
+            }
+          : null,
+      recentCount: Number(row?.recent_count ?? 0),
+    };
+  }
+
+  async getEmailChangeOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: EmailChangeOtpRecord | null; recentCount: number }> {
+    const res = await queryDb<{
+      id: string | null;
+      user_id: string | null;
+      new_email: string | null;
+      otp_hash: string | null;
+      attempts: number | null;
+      max_attempts: number | null;
+      expires_at: Date | null;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date | null;
+      recent_count: number;
+    }>(
+      `WITH latest AS (
+         SELECT id, user_id, new_email::text AS new_email, otp_hash, attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
+         FROM email_change_otps
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ),
+       recent AS (
+         SELECT COUNT(*)::int AS recent_count
+         FROM email_change_otps
+         WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL
+       )
+       SELECT l.id, l.user_id, l.new_email, l.otp_hash, l.attempts, l.max_attempts, l.expires_at, l.consumed_at, l.invalidated_at, l.created_at, r.recent_count
+       FROM recent r
+       LEFT JOIN latest l ON TRUE`,
+      [userId, since],
+    );
+    const row = res.rows[0];
+    return {
+      latest:
+        row?.id && row.user_id && row.new_email && row.otp_hash && row.expires_at && row.created_at
+          ? {
+              id: row.id,
+              userId: row.user_id,
+              newEmail: row.new_email,
+              otpHash: row.otp_hash,
+              attempts: row.attempts ?? 0,
+              maxAttempts: row.max_attempts ?? 5,
+              expiresAt: row.expires_at,
+              consumedAt: row.consumed_at,
+              invalidatedAt: row.invalidated_at,
+              createdAt: row.created_at,
+            }
+          : null,
+      recentCount: Number(row?.recent_count ?? 0),
+    };
+  }
+
+  async getProfileChangeOtpState(
+    userId: string,
+    since: Date,
+  ): Promise<{ latest: ProfileChangeOtpRecord | null; recentCount: number }> {
+    const res = await queryDb<{
+      id: string | null;
+      user_id: string | null;
+      change_type: ProfileChangeType | null;
+      pending_payload: ProfileChangePendingPayload | null;
+      otp_hash: string | null;
+      attempts: number | null;
+      max_attempts: number | null;
+      expires_at: Date | null;
+      consumed_at: Date | null;
+      invalidated_at: Date | null;
+      created_at: Date | null;
+      recent_count: number;
+    }>(
+      `WITH latest AS (
+         SELECT id, user_id, change_type, pending_payload, otp_hash, attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
+         FROM profile_change_otps
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ),
+       recent AS (
+         SELECT COUNT(*)::int AS recent_count
+         FROM profile_change_otps
+         WHERE user_id = $1 AND created_at >= $2 AND invalidated_at IS NULL
+       )
+       SELECT l.id, l.user_id, l.change_type, l.pending_payload, l.otp_hash, l.attempts, l.max_attempts,
+              l.expires_at, l.consumed_at, l.invalidated_at, l.created_at, r.recent_count
+       FROM recent r
+       LEFT JOIN latest l ON TRUE`,
+      [userId, since],
+    );
+    const row = res.rows[0];
+    return {
+      latest:
+        row?.id &&
+        row.user_id &&
+        row.change_type &&
+        row.otp_hash &&
+        row.expires_at &&
+        row.created_at
+          ? {
+              id: row.id,
+              userId: row.user_id,
+              changeType: row.change_type,
+              pendingPayload: row.pending_payload ?? {},
+              otpHash: row.otp_hash,
+              attempts: row.attempts ?? 0,
+              maxAttempts: row.max_attempts ?? 5,
+              expiresAt: row.expires_at,
+              consumedAt: row.consumed_at,
+              invalidatedAt: row.invalidated_at,
+              createdAt: row.created_at,
+            }
+          : null,
+      recentCount: Number(row?.recent_count ?? 0),
+    };
+  }
+
+  async issueProfileChangeOtp(params: {
+    userId: string;
+    changeType: ProfileChangeType;
+    pendingPayload: ProfileChangePendingPayload;
+    otpHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<string> {
+    return withTransaction(async (client) => {
+      await client.query(
+        `UPDATE profile_change_otps
+         SET invalidated_at = NOW()
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+        [params.userId],
+      );
+
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO profile_change_otps (user_id, change_type, pending_payload, otp_hash, max_attempts, expires_at)
+         VALUES ($1, $2, $3::jsonb, $4, $5, $6)
+         RETURNING id`,
+        [
+          params.userId,
+          params.changeType,
+          JSON.stringify(params.pendingPayload),
+          params.otpHash,
+          params.maxAttempts,
+          params.expiresAt,
+        ],
+      );
+
+      await insertAuditRow(client, {
+        actorUserId: params.userId,
+        targetUserId: params.userId,
+        action: 'USER_PROFILE_CHANGE_OTP_REQUESTED',
+        entityType: 'PROFILE_CHANGE_OTP',
+        entityId: inserted.rows[0].id,
+        metadata: {
+          changeType: params.changeType,
+          hasNameChange: Boolean(params.pendingPayload.fullName),
+          hasPhoneChange: params.pendingPayload.phoneE164 !== undefined,
+        },
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+        requestId: params.requestId,
+      });
+
+      return inserted.rows[0].id;
+    });
+  }
+
+  async invalidateProfileChangeOtpById(otpId: string): Promise<void> {
+    await queryDb(
+      `UPDATE profile_change_otps
+       SET invalidated_at = NOW()
+       WHERE id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+      [otpId],
+    );
+  }
+
+  async verifyProfileChangeOtpAndApply(input: {
+    userId: string;
+    verifyHash: (expectedHash: string, pendingPayload: ProfileChangePendingPayload) => boolean;
+    onVerifiedBeforeCommit?: (context: {
+      userId: string;
+      firebaseUid: string | null;
+      nextFullName: string;
+    }) => Promise<{ firebaseSyncPending?: boolean } | void>;
+    ipAddress: string | null;
+    userAgent: string | null;
+    requestId: string | null;
+  }): Promise<ProfileChangeConsumeResult> {
+    return withTransaction(async (client) => {
+      const otpQuery = await client.query<{
+        id: string;
+        change_type: ProfileChangeType;
+        pending_payload: ProfileChangePendingPayload;
+        otp_hash: string;
+        attempts: number;
+        max_attempts: number;
+        expires_at: Date;
+      }>(
+        `SELECT id, change_type, pending_payload, otp_hash, attempts, max_attempts, expires_at
+         FROM profile_change_otps
+         WHERE user_id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [input.userId],
+      );
+
+      const otpRow = otpQuery.rows[0];
+      if (!otpRow) {
+        return { status: 'NOT_FOUND' };
+      }
+      if (otpRow.attempts >= otpRow.max_attempts) {
+        return { status: 'TOO_MANY_ATTEMPTS' };
+      }
+      if (otpRow.expires_at.getTime() <= Date.now()) {
+        return { status: 'EXPIRED' };
+      }
+
+      const payload = otpRow.pending_payload ?? {};
+      if (!input.verifyHash(otpRow.otp_hash, payload)) {
+        const nextAttempts = otpRow.attempts + 1;
+        await client.query(
+          `UPDATE profile_change_otps
+           SET attempts = $2,
+               invalidated_at = CASE WHEN $2 >= max_attempts THEN NOW() ELSE invalidated_at END
+           WHERE id = $1`,
+          [otpRow.id, nextAttempts],
+        );
+        return {
+          status: nextAttempts >= otpRow.max_attempts ? 'TOO_MANY_ATTEMPTS' : 'INVALID_CODE',
+        };
+      }
+
+      const userQuery = await client.query<{
+        user_id: string;
+        firebase_uid: string | null;
+        full_name: string;
+        phone_e164: string | null;
+      }>(
+        `SELECT u.id AS user_id, u.firebase_uid, p.full_name, p.phone_e164
+         FROM users u
+         JOIN user_profiles p ON p.user_id = u.id
+         WHERE u.id = $1 AND u.archived_at IS NULL AND u.deleted_at IS NULL
+         LIMIT 1`,
+        [input.userId],
+      );
+      const current = userQuery.rows[0];
+      if (!current) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      const nextFullName = payload.fullName?.trim() || current.full_name;
+      const syncResult = input.onVerifiedBeforeCommit
+        ? await input.onVerifiedBeforeCommit({
+            userId: current.user_id,
+            firebaseUid: current.firebase_uid,
+            nextFullName,
+          })
+        : undefined;
+
+      await client.query(`UPDATE profile_change_otps SET consumed_at = NOW() WHERE id = $1`, [
+        otpRow.id,
+      ]);
+
+      const hasPhoneUpdate = payload.phoneE164 !== undefined;
+      await client.query(
+        `UPDATE user_profiles
+         SET full_name = $2,
+             display_name = CASE WHEN $3::boolean THEN $4::text ELSE display_name END,
+             timezone = COALESCE($5::text, timezone),
+             country_code = CASE WHEN $6::boolean THEN $7::text ELSE country_code END,
+             phone_number = CASE WHEN $6::boolean THEN $8::text ELSE phone_number END,
+             phone_e164 = CASE WHEN $6::boolean THEN $9::text ELSE phone_e164 END,
+             phone_verified = CASE
+               WHEN $6::boolean THEN (NULLIF($9::text, '') IS NOT NULL)
+               ELSE phone_verified
+             END,
+             phone_verified_at = CASE
+               WHEN $6::boolean AND NULLIF($9::text, '') IS NOT NULL THEN NOW()
+               WHEN $6::boolean AND NULLIF($9::text, '') IS NULL THEN NULL
+               ELSE phone_verified_at
+             END
+         WHERE user_id = $1`,
+        [
+          input.userId,
+          nextFullName,
+          payload.displayName !== undefined,
+          payload.displayName ?? null,
+          payload.timezone ?? null,
+          hasPhoneUpdate,
+          hasPhoneUpdate ? (payload.countryCode ?? null) : null,
+          hasPhoneUpdate ? (payload.phoneNumber ?? null) : null,
+          hasPhoneUpdate ? (payload.phoneE164 ?? null) : null,
+        ],
+      );
+
+      await insertAuditRow(client, {
+        actorUserId: input.userId,
+        targetUserId: input.userId,
+        action: 'USER_PROFILE_UPDATED',
+        entityType: 'USER_PROFILE',
+        entityId: input.userId,
+        metadata: {
+          otpVerified: true,
+          changeType: otpRow.change_type,
+          previousFullName: current.full_name,
+          fullName: nextFullName,
+          phoneUpdated: hasPhoneUpdate,
+          firebaseSyncPending: Boolean(syncResult?.firebaseSyncPending),
+        },
+        ipAddress: input.ipAddress,
+        userAgent: input.userAgent,
+        requestId: input.requestId,
+      });
+
+      const updated = await client.query<ProfileRow>(PROFILE_SELECT_SQL, [input.userId]);
+      const updatedRow = updated.rows[0];
+      if (!updatedRow) {
+        return { status: 'NOT_FOUND' };
+      }
+
+      return {
+        status: 'VERIFIED',
+        profile: mapProfileRow(updatedRow),
+        previousFullName: current.full_name,
+        previousPhoneE164: current.phone_e164,
+        firebaseSyncPending: Boolean(syncResult?.firebaseSyncPending),
+      };
+    });
+  }
+
+  async listInAppNotifications(params: {
+    userId: string;
+    page: number;
+    pageSize: number;
+  }): Promise<
+    PaginatedResult<InAppNotificationRecord> & { totalPages: number; unreadCount: number }
+  > {
+    const countRes = await queryDbAsUser<{ total_count: string; unread_count: string }>(
+      params.userId,
+      `SELECT
+         COUNT(*)::text AS total_count,
+         COUNT(*) FILTER (WHERE is_read = FALSE)::text AS unread_count
+       FROM in_app_notifications
+       WHERE user_id = $1`,
+      [params.userId],
+    );
+    const totalCount = Number(countRes.rows[0]?.total_count ?? 0);
+    const unreadCount = Number(countRes.rows[0]?.unread_count ?? 0);
+    const totalPages = Math.max(1, Math.ceil(totalCount / params.pageSize));
+    const offset = (params.page - 1) * params.pageSize;
+
+    const rowsRes = await queryDbAsUser<{
+      id: string;
+      user_id: string;
+      category: string;
+      title: string;
+      message: string;
+      metadata: Record<string, unknown> | null;
+      is_read: boolean;
+      read_at: Date | null;
+      created_at: Date;
+    }>(
+      params.userId,
+      `SELECT id, user_id, category, title, message, metadata, is_read, read_at, created_at
+       FROM in_app_notifications
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2 OFFSET $3`,
+      [params.userId, params.pageSize, offset],
+    );
+
+    return {
+      items: rowsRes.rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        category: r.category,
+        title: r.title,
+        message: r.message,
+        metadata: r.metadata ?? {},
+        isRead: r.is_read,
+        readAt: r.read_at,
+        createdAt: r.created_at,
+      })),
+      totalCount,
+      page: params.page,
+      pageSize: params.pageSize,
+      totalPages,
+      unreadCount,
+    };
+  }
+
+  async markInAppNotificationRead(params: {
+    userId: string;
+    notificationId?: string;
+    markAll?: boolean;
+  }): Promise<number> {
+    if (params.markAll) {
+      const res = await queryDbAsUser(
+        params.userId,
+        `UPDATE in_app_notifications
+         SET is_read = TRUE, read_at = NOW()
+         WHERE user_id = $1 AND is_read = FALSE`,
+        [params.userId],
+      );
+      return res.rowCount ?? 0;
+    }
+
+    if (!params.notificationId) {
+      return 0;
+    }
+
+    const res = await queryDbAsUser(
+      params.userId,
+      `UPDATE in_app_notifications
+       SET is_read = TRUE, read_at = NOW()
+       WHERE user_id = $1 AND id = $2 AND is_read = FALSE`,
+      [params.userId, params.notificationId],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  async createInAppNotifications(
+    items: Array<{
+      userId: string;
+      category: string;
+      title: string;
+      message: string;
+      metadata?: Record<string, unknown>;
+    }>,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    await withTransaction(async (client) => {
+      for (const item of items) {
+        await client.query(
+          `INSERT INTO in_app_notifications (user_id, category, title, message, metadata)
+           VALUES ($1, $2, $3, $4, $5::jsonb)`,
+          [
+            item.userId,
+            item.category,
+            item.title,
+            item.message,
+            JSON.stringify(item.metadata ?? {}),
+          ],
+        );
+      }
+    });
+  }
+
+  async hasEmailDeliveryByDedupeKey(dedupeKey: string): Promise<boolean> {
+    const res = await queryDb<{ found: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM email_delivery_logs WHERE dedupe_key = $1
+       ) AS found`,
+      [dedupeKey],
+    );
+    return Boolean(res.rows[0]?.found);
+  }
+
+  async recordBrevoWebhookEvents(
+    events: Array<{
+      providerMessageId: string;
+      eventStatus: string;
+      occurredAt: Date;
+      eventKey?: string;
+    }>,
+  ): Promise<number> {
+    if (events.length === 0) return 0;
+    return withTransaction(async (client) => {
+      let updated = 0;
+      for (const ev of events) {
+        const normalized = ev.eventStatus.trim().toLowerCase();
+        const eventKey =
+          ev.eventKey ??
+          `${ev.providerMessageId}|${normalized}|${Math.floor(ev.occurredAt.getTime() / 1000)}`;
+
+        const replayCheck = await client.query(
+          `INSERT INTO processed_webhook_events (
+             provider, event_key, provider_message_id, event_status, event_timestamp
+           )
+           VALUES ('BREVO', $1, $2, $3, $4)
+           ON CONFLICT (provider, event_key) DO NOTHING`,
+          [
+            eventKey.slice(0, 160),
+            ev.providerMessageId.slice(0, 200),
+            normalized.slice(0, 60),
+            ev.occurredAt,
+          ],
+        );
+        if ((replayCheck.rowCount ?? 0) === 0) {
+          continue;
+        }
+
+        const isDelivered = normalized === 'delivered';
+        const isBounceOrFail =
+          normalized === 'hard_bounce' ||
+          normalized === 'soft_bounce' ||
+          normalized === 'blocked' ||
+          normalized === 'spam' ||
+          normalized === 'invalid_email' ||
+          normalized === 'error';
+
+        const res = await client.query(
+          `UPDATE email_delivery_logs
+           SET provider_event_status = CASE
+                 WHEN LOWER(COALESCE(provider_event_status, '')) = 'delivered' AND NOT $5::boolean THEN provider_event_status
+                 ELSE $2
+               END,
+               delivered_at = CASE WHEN $3::boolean THEN COALESCE(delivered_at, $4) ELSE delivered_at END,
+               bounced_at = CASE WHEN $5::boolean THEN COALESCE(bounced_at, $4) ELSE bounced_at END
+           WHERE provider_message_id = $1`,
+          [
+            ev.providerMessageId,
+            normalized.slice(0, 40),
+            isDelivered,
+            ev.occurredAt,
+            isBounceOrFail,
+          ],
+        );
+        updated += res.rowCount ?? 0;
+      }
+      return updated;
+    });
   }
 }
 

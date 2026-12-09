@@ -10,6 +10,7 @@ import {
   checkEligibilityQuerySchema,
   createDraftBodySchema,
   editMessageBodySchema,
+  listArchivedUserMessagesQuerySchema,
   listMessagesQuerySchema,
   messageIdParamSchema,
   scheduleMessageBodySchema,
@@ -46,6 +47,11 @@ export function createMessagesRouter(deps?: {
     controller.scheduleMessage,
   );
 
+  router.get(
+    '/archived',
+    validateRequest({ query: listArchivedUserMessagesQuerySchema }),
+    controller.listArchivedMessages,
+  );
   router.get('/', validateRequest({ query: listMessagesQuerySchema }), controller.listMessages);
   router.post(
     '/',
@@ -67,12 +73,19 @@ export function createMessagesRouter(deps?: {
     validateRequest({ params: messageIdParamSchema, body: editMessageBodySchema }),
     controller.editMessage,
   );
-  router.delete(
-    '/:id',
+  router.post(
+    '/:id/archive',
     mutationLimiter,
     csrfMiddleware,
     validateRequest({ params: messageIdParamSchema }),
-    controller.deleteDraft,
+    controller.archiveDraft,
+  );
+  router.post(
+    '/:id/restore',
+    mutationLimiter,
+    csrfMiddleware,
+    validateRequest({ params: messageIdParamSchema }),
+    controller.restoreMessageOrDraft,
   );
   router.post(
     '/:id/cancel',

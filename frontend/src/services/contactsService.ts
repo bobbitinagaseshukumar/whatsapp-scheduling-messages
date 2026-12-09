@@ -9,6 +9,7 @@ import type {
   ContactValidationStatus,
   CreateOrUpdateContactPayload,
   ImportContactsPayload,
+  PaginatedArchivedContactsResponse,
   PaginatedContactsResponse,
 } from '../types/contacts';
 
@@ -69,14 +70,46 @@ export const contactsService = {
     return res.data;
   },
 
-  async deleteContact(
+  async listArchivedContacts(params: {
+    page: number;
+    pageSize: number;
+    search?: string;
+  }): Promise<PaginatedArchivedContactsResponse> {
+    const query = new URLSearchParams({
+      page: String(params.page),
+      pageSize: String(params.pageSize),
+    });
+    if (params.search?.trim()) query.set('search', params.search.trim());
+    const res = await apiRequest<PaginatedArchivedContactsResponse>(
+      `/contacts/archived?${query.toString()}`,
+    );
+    return res.data;
+  },
+
+  async archiveContact(
+    contactId: string,
+    reason: string | null | undefined,
+    csrfToken: string,
+  ): Promise<{ archived: true; contactId: string; contact: ContactItem }> {
+    const res = await apiRequest<{ archived: true; contactId: string; contact: ContactItem }>(
+      `/contacts/${encodeURIComponent(contactId)}/archive`,
+      {
+        method: 'POST',
+        body: reason?.trim() ? { reason: reason.trim() } : {},
+        csrfToken,
+      },
+    );
+    return res.data;
+  },
+
+  async restoreContact(
     contactId: string,
     csrfToken: string,
-  ): Promise<{ deleted: true; contactId: string }> {
-    const res = await apiRequest<{ deleted: true; contactId: string }>(
-      `/contacts/${encodeURIComponent(contactId)}`,
+  ): Promise<{ restored: true; contactId: string; contact: ContactItem }> {
+    const res = await apiRequest<{ restored: true; contactId: string; contact: ContactItem }>(
+      `/contacts/${encodeURIComponent(contactId)}/restore`,
       {
-        method: 'DELETE',
+        method: 'POST',
         csrfToken,
       },
     );

@@ -25,6 +25,8 @@ export async function authenticateWithFirebaseAndBackend(params: {
   rememberMe?: boolean;
   backendLogin: (payload: LoginPayload) => Promise<LoginResponse>;
 }): Promise<LoginResponse> {
+  await firebaseClient.ensureInitialized?.();
+
   if (!firebaseClient.isConfigured()) {
     return params.backendLogin({
       email: params.email,
@@ -140,14 +142,24 @@ export async function signInWithGoogleAndBackend(params: {
   onAdminOtpRequired?: (challenge: AdminLoginOtpChallengeResponse) => void;
   navigate: NavigateFunction;
   resolveAuthenticatedDestination: (user: AuthUser) => string;
-}): Promise<void> {
+}): Promise<{ redirected: boolean }> {
+  await firebaseClient.ensureInitialized?.();
   if (!firebaseClient.isConfigured()) {
     throw new Error(
       'Google sign-in is unavailable until Firebase web environment variables are configured.',
     );
   }
 
-  const googleAccount = await firebaseClient.signInWithGoogle(params.rememberMe);
+  let googleAccount: Awaited<ReturnType<typeof firebaseClient.signInWithGoogle>>;
+  try {
+    googleAccount = await firebaseClient.signInWithGoogle(params.rememberMe);
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Redirecting to Google Sign-In...') {
+      return { redirected: true };
+    }
+    throw error;
+  }
+
   if (!googleAccount) {
     throw new Error(
       'Google sign-in is unavailable until Firebase web environment variables are configured.',
@@ -167,7 +179,7 @@ export async function signInWithGoogleAndBackend(params: {
       error instanceof ApiClientError &&
       navigateForAccountStateError(error, params.navigate, googleAccount.email)
     ) {
-      return;
+      return { redirected: false };
     }
     throw error;
   }
@@ -178,13 +190,13 @@ export async function signInWithGoogleAndBackend(params: {
     } else {
       params.navigate(ADMIN_ROUTES.LOGIN, { state: { adminOtpChallenge: response } });
     }
-    return;
+    return { redirected: false };
   }
 
   if (response.authenticated) {
     params.onAuthenticated(response.user, response.csrfToken);
     params.navigate(params.resolveAuthenticatedDestination(response.user), { replace: true });
-    return;
+    return { redirected: false };
   }
 
   await firebaseClient.signOut();
@@ -194,4 +206,72 @@ export async function signInWithGoogleAndBackend(params: {
       message: response.message,
     },
   });
+  return { redirected: false };
+}
+
+/**
+ * Handles returning from a Firebase Google `signInWithRedirect` flow on mobile or
+ * popup-blocked browsers for `/login`, `/register`, and `/admin/login`.
+ */
+export async function completePendingGoogleRedirect(params: {
+  backendGoogleAuth?: (payload: {
+    firebaseIdToken: string;
+    rememberMe?: boolean;
+  }) => Promise<GoogleAuthResponse>;
+  onAuthenticated: (user: AuthUser, csrfToken: string) => void;
+  onAdminOtpRequired?: (challenge: AdminLoginOtpChallengeResponse) => void;
+  navigate: NavigateFunction;
+  resolveAuthenticatedDestination: (user: AuthUser) => string;
+}): Promise<boolean> {
+  await firebaseClient.ensureInitialized?.();
+  if (!firebaseClient.isConfigured() || !firebaseClient.consumeGoogleRedirectResult) {
+    return false;
+  }
+
+  const redirectOutcome = await firebaseClient.consumeGoogleRedirectResult();
+  if (!redirectOutcome) {
+    return false;
+  }
+
+  let response: GoogleAuthResponse;
+  try {
+    const submitGoogle = params.backendGoogleAuth ?? authService.googleAuth;
+    response = await submitGoogle({
+      firebaseIdToken: redirectOutcome.idToken,
+      rememberMe: redirectOutcome.rememberMe,
+    });
+  } catch (error) {
+    await firebaseClient.signOut();
+    if (
+      error instanceof ApiClientError &&
+      navigateForAccountStateError(error, params.navigate, redirectOutcome.email)
+    ) {
+      return true;
+    }
+    throw error;
+  }
+
+  if ('otpRequired' in response) {
+    if (params.onAdminOtpRequired) {
+      params.onAdminOtpRequired(response);
+    } else {
+      params.navigate(ADMIN_ROUTES.LOGIN, { state: { adminOtpChallenge: response } });
+    }
+    return true;
+  }
+
+  if (response.authenticated) {
+    params.onAuthenticated(response.user, response.csrfToken);
+    params.navigate(params.resolveAuthenticatedDestination(response.user), { replace: true });
+    return true;
+  }
+
+  await firebaseClient.signOut();
+  params.navigate(AUTH_ROUTES.ACCOUNT_PENDING, {
+    state: {
+      emailMasked: response.emailMasked,
+      message: response.message,
+    },
+  });
+  return true;
 }

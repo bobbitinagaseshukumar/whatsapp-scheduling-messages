@@ -78,26 +78,61 @@ export const listAuditLogsQuerySchema = paginationQuerySchema.extend({
   search: z.string().trim().max(120).optional(),
 });
 
-export const auditLogIdParamSchema = z.object({
-  logId: z.string().uuid('Invalid audit log ID'),
+export const adminMessageIdParamSchema = z.object({
+  messageId: z.string().uuid('Invalid scheduled message ID'),
 });
 
-export const deleteAuditLogsQuerySchema = z.object({
-  action: z.string().trim().max(80).optional(),
-  olderThanDays: z.coerce.number().int().min(1).max(3650).optional(),
+export const adminContactIdParamSchema = z.object({
+  contactId: z.string().uuid('Invalid contact ID'),
+});
+
+export const archiveRecordBodySchema = z
+  .object({
+    reason: z
+      .union([
+        z.string().trim().max(500, 'Archive reason must be at most 500 characters'),
+        z.null(),
+      ])
+      .optional()
+      .transform((val) => (typeof val === 'string' && val.length > 0 ? val : undefined)),
+    internalNote: z
+      .string()
+      .trim()
+      .max(500, 'Internal note must be at most 500 characters')
+      .optional(),
+  })
+  .prefault({});
+
+export const restoreRecordBodySchema = z
+  .object({
+    internalNote: z
+      .string()
+      .trim()
+      .max(500, 'Internal note must be at most 500 characters')
+      .optional(),
+  })
+  .prefault({});
+
+export const listArchivedRecordsQuerySchema = paginationQuerySchema.extend({
+  search: z.string().trim().max(120).optional(),
 });
 
 export const auditLoggingToggleBodySchema = z.object({
   enabled: z.boolean(),
 });
 
-export const deleteApprovalsQuerySchema = z.object({
-  status: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'REVIEWED', 'ALL']).default('REVIEWED'),
-});
-
-export const adminMessageIdParamSchema = z.object({
-  messageId: z.string().uuid('Invalid scheduled message ID'),
-});
+export const bulkArchiveApprovalsBodySchema = z
+  .object({
+    status: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'REVIEWED', 'ALL']).default('REVIEWED'),
+    reason: z
+      .union([
+        z.string().trim().max(500, 'Archive reason must be at most 500 characters'),
+        z.null(),
+      ])
+      .optional()
+      .transform((val) => (typeof val === 'string' && val.length > 0 ? val : undefined)),
+  })
+  .prefault({ status: 'REVIEWED' });
 
 export const adminMessagesQuerySchema = paginationQuerySchema.extend({
   status: z
@@ -117,12 +152,27 @@ export const adminMessagesQuerySchema = paginationQuerySchema.extend({
   userId: z.string().uuid('Invalid userId').optional(),
 });
 
-export const deleteAdminMessagesQuerySchema = z.object({
-  status: z
-    .enum(['ALL', 'DRAFT', 'SCHEDULED', 'SENT', 'DELIVERED', 'READ', 'FAILED', 'CANCELLED'])
-    .default('ALL'),
-  userId: z.string().uuid('Invalid userId').optional(),
-  olderThanDays: z.coerce.number().int().min(1).max(3650).optional(),
+export const bulkArchiveMessagesBodySchema = z
+  .object({
+    status: z
+      .enum(['ALL', 'DRAFT', 'SCHEDULED', 'SENT', 'DELIVERED', 'READ', 'FAILED', 'CANCELLED'])
+      .default('SENT'),
+    userId: z.string().uuid('Invalid userId').optional(),
+    olderThanDays: z.coerce.number().int().min(1).max(3650).optional(),
+    reason: z
+      .union([
+        z.string().trim().max(500, 'Archive reason must be at most 500 characters'),
+        z.null(),
+      ])
+      .optional()
+      .transform((val) => (typeof val === 'string' && val.length > 0 ? val : undefined)),
+  })
+  .prefault({ status: 'SENT' });
+
+export const listAdminNotificationsQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(['ALL', 'SENT', 'FAILED', 'NOT_CONFIGURED']).default('ALL'),
+  category: z.string().trim().max(80).optional(),
+  search: z.string().trim().max(120).optional(),
 });
 
 export type ListApprovalsQuery = z.infer<typeof listApprovalsQuerySchema>;
@@ -132,8 +182,11 @@ export type ListUsersQuery = z.infer<typeof listUsersQuerySchema>;
 export type SuspendUserInput = z.infer<typeof suspendUserBodySchema>;
 export type ReactivateUserInput = z.infer<typeof reactivateUserBodySchema>;
 export type ListAuditLogsQuery = z.infer<typeof listAuditLogsQuerySchema>;
-export type DeleteAuditLogsQuery = z.infer<typeof deleteAuditLogsQuerySchema>;
 export type AuditLoggingToggleInput = z.infer<typeof auditLoggingToggleBodySchema>;
-export type DeleteApprovalsQuery = z.infer<typeof deleteApprovalsQuerySchema>;
+export type ArchiveRecordBodyInput = z.infer<typeof archiveRecordBodySchema>;
+export type RestoreRecordBodyInput = z.infer<typeof restoreRecordBodySchema>;
+export type ListArchivedRecordsQuery = z.infer<typeof listArchivedRecordsQuerySchema>;
+export type BulkArchiveApprovalsInput = z.infer<typeof bulkArchiveApprovalsBodySchema>;
 export type AdminMessagesQuery = z.infer<typeof adminMessagesQuerySchema>;
-export type DeleteAdminMessagesQuery = z.infer<typeof deleteAdminMessagesQuerySchema>;
+export type BulkArchiveMessagesInput = z.infer<typeof bulkArchiveMessagesBodySchema>;
+export type ListAdminNotificationsQuery = z.infer<typeof listAdminNotificationsQuerySchema>;

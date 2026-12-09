@@ -77,7 +77,13 @@ export interface UserProfileResponse {
   accountStatus: AccountStatus;
   fullName: string;
   displayName: string | null;
+  countryCode: string | null;
+  phoneNumber: string | null;
+  phoneE164: string | null;
+  phoneVerified: boolean;
+  phoneVerifiedAt: string | null;
   timezone: string;
+  hasPassword: boolean;
   lastLoginAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -87,6 +93,34 @@ export interface UpdateProfilePayload {
   fullName: string;
   displayName?: string | null;
   timezone: string;
+}
+
+export interface RequestProfileChangeOtpPayload {
+  fullName: string;
+  displayName?: string | null;
+  countryCode?: string | null;
+  phoneNumber?: string | null;
+  timezone?: string;
+}
+
+export interface RequestProfileChangeOtpResponse {
+  emailMasked: string;
+  emailSent: boolean;
+  expiresInMinutes: number;
+  cooldownSeconds: number;
+  changeType: string;
+  message: string;
+}
+
+export interface VerifyProfileChangePayload {
+  otp: string;
+}
+
+export interface VerifyProfileChangeResponse {
+  profile: UserProfileResponse;
+  notificationSent: boolean;
+  firebaseSyncPending: boolean;
+  message: string;
 }
 
 export interface RequestChangePasswordOtpPayload {
@@ -162,4 +196,26 @@ export interface NotificationPreferencesResponse {
 
 export interface UpdateNotificationPreferencesPayload {
   emailAccountActivity?: boolean;
+  emailDeliveryNotifications?: boolean;
+  emailScheduleReminders?: boolean;
+}
+
+export interface InAppNotificationItem {
+  id: string;
+  category: string;
+  title: string;
+  message: string;
+  metadata: Record<string, unknown>;
+  isRead: boolean;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface PaginatedInAppNotifications {
+  items: InAppNotificationItem[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  unreadCount: number;
 }

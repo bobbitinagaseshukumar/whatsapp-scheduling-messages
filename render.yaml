@@ -28,6 +28,8 @@ services:
         value: whatsapp-media
       - key: DATABASE_URL
         sync: false
+      - key: DATABASE_SSL_CA
+        sync: false
       - key: SESSION_SECRET
         sync: false
       - key: CSRF_SECRET
@@ -44,7 +46,17 @@ services:
         sync: false
       - key: FIREBASE_PRIVATE_KEY
         sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
       - key: FIREBASE_WEB_API_KEY
+        sync: false
+      - key: FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: FIREBASE_APP_ID
+        sync: false
+      - key: FIREBASE_STORAGE_BUCKET
+        sync: false
+      - key: FIREBASE_MESSAGING_SENDER_ID
         sync: false
       - key: BREVO_API_KEY
         sync: false
@@ -52,6 +64,14 @@ services:
         sync: false
       - key: BREVO_SENDER_NAME
         value: WhatsApp Scheduler
+      - key: BREVO_WEBHOOK_SECRET
+        sync: false
+      - key: BREVO_WEBHOOK_ALLOWED_IPS
+        sync: false
+      - key: ADMIN_NOTIFICATION_EMAIL
+        sync: false
+      - key: SUPPORT_CONTACT_EMAIL
+        sync: false
       - key: META_APP_ID
         sync: false
       - key: META_APP_SECRET

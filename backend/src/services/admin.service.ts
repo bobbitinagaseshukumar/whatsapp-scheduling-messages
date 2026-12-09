@@ -18,6 +18,10 @@ import {
 import {
   defaultAdminRepository,
   type AdminApprovalItem,
+  type AdminArchivedApprovalItem,
+  type AdminArchivedContactItem,
+  type AdminArchivedMessageItem,
+  type AdminArchivedUserItem,
   type AdminAuditLogItem,
   type AdminDashboardStats,
   type AdminRepository,
@@ -35,15 +39,18 @@ import { logger } from '../utils/logger';
 import type {
   AdminMessagesQuery,
   ApproveRegistrationInput,
+  ArchiveRecordBodyInput,
   AuditLoggingToggleInput,
-  DeleteAdminMessagesQuery,
-  DeleteApprovalsQuery,
-  DeleteAuditLogsQuery,
+  BulkArchiveApprovalsInput,
+  BulkArchiveMessagesInput,
+  ListAdminNotificationsQuery,
   ListApprovalsQuery,
+  ListArchivedRecordsQuery,
   ListAuditLogsQuery,
   ListUsersQuery,
   ReactivateUserInput,
   RejectRegistrationInput,
+  RestoreRecordBodyInput,
   SuspendUserInput,
 } from '../validators/admin.validator';
 import type { LoginInput } from '../validators/auth.validator';
@@ -55,6 +62,7 @@ import {
   type LoginStepOutcome,
   type RequestMetaContext,
 } from './auth.service';
+import { defaultEmailOutboxService } from './emailOutbox.service';
 
 export interface EmailDeliverySummary {
   status: 'SENT' | 'FAILED' | 'NOT_CONFIGURED';
@@ -188,6 +196,9 @@ export class AdminService {
       fullName: committed.targetUser.fullName,
       category: 'ACCOUNT_APPROVED',
       template,
+      dedupeKey: committed.approvalId ? `approval-approved:${committed.approvalId}` : undefined,
+      relatedEntityType: 'APPROVAL_REQUEST',
+      relatedEntityId: committed.approvalId,
     });
 
     return {
@@ -229,6 +240,9 @@ export class AdminService {
       fullName: committed.targetUser.fullName,
       category: 'ACCOUNT_REJECTED',
       template,
+      dedupeKey: committed.approvalId ? `approval-rejected:${committed.approvalId}` : undefined,
+      relatedEntityType: 'APPROVAL_REQUEST',
+      relatedEntityId: committed.approvalId,
     });
 
     return {
@@ -373,6 +387,36 @@ export class AdminService {
     };
   }
 
+  async listNotifications(query: ListAdminNotificationsQuery) {
+    if (!this.repository.listEmailNotifications) {
+      return {
+        items: [],
+        totalCount: 0,
+        page: query.page,
+        pageSize: query.pageSize,
+        totalPages: 1,
+        summary: {
+          sentCount: 0,
+          failedCount: 0,
+          deliveredCount: 0,
+          bouncedCount: 0,
+        },
+      };
+    }
+
+    const result = await this.repository.listEmailNotifications({
+      status: query.status,
+      category: query.category,
+      search: query.search,
+      page: query.page,
+      pageSize: query.pageSize,
+    });
+    return {
+      ...result,
+      totalPages: Math.max(1, Math.ceil(result.totalCount / result.pageSize)),
+    };
+  }
+
   async getAuditLoggingSetting(): Promise<AuditLoggingSetting> {
     if (!this.repository.getAuditLoggingSetting) {
       throw new AppError({
@@ -405,121 +449,151 @@ export class AdminService {
     });
   }
 
-  async deleteAuditLog(params: {
-    logId: string;
-    actor: AuthenticatedActor;
-  }): Promise<{ deletedLogId: string; message: string }> {
-    if (!this.repository.deleteAuditLogById) {
+  async listArchivedApprovals(
+    query: ListArchivedRecordsQuery,
+  ): Promise<PaginatedResult<AdminArchivedApprovalItem> & { totalPages: number }> {
+    if (!this.repository.listArchivedApprovals) {
       throw new AppError({
         statusCode: 500,
-        code: 'AUDIT_DELETE_UNSUPPORTED',
-        message: 'Audit log deletion is not supported.',
+        code: 'APPROVAL_ARCHIVE_UNSUPPORTED',
+        message: 'Listing archived approvals is not supported.',
       });
     }
-    const deleted = await this.repository.deleteAuditLogById({
-      logId: params.logId,
-      adminUserId: params.actor.userId,
-    });
-    if (!deleted) {
-      throw new NotFoundError('Audit log entry not found.');
-    }
+    const result = await this.repository.listArchivedApprovals(query);
     return {
-      deletedLogId: params.logId,
-      message: 'Audit log entry removed from database.',
+      ...result,
+      totalPages: Math.max(1, Math.ceil(result.totalCount / result.pageSize)),
     };
   }
 
-  async purgeAuditLogs(params: {
-    query: DeleteAuditLogsQuery;
-    actor: AuthenticatedActor;
-  }): Promise<{ deletedCount: number; message: string }> {
-    if (!this.repository.purgeAuditLogs) {
-      throw new AppError({
-        statusCode: 500,
-        code: 'AUDIT_DELETE_UNSUPPORTED',
-        message: 'Audit log purging is not supported.',
-      });
-    }
-    const result = await this.repository.purgeAuditLogs({
-      action: params.query.action,
-      olderThanDays: params.query.olderThanDays,
-      adminUserId: params.actor.userId,
-    });
-    return {
-      deletedCount: result.deletedCount,
-      message: `Deleted ${result.deletedCount} audit log record(s) from database.`,
-    };
-  }
-
-  async deleteApproval(params: {
+  async archiveApproval(params: {
     approvalId: string;
     actor: AuthenticatedActor;
+    input?: ArchiveRecordBodyInput;
     meta: RequestMetaContext;
-  }): Promise<{ deletedApprovalId: string; message: string }> {
-    if (!this.repository.deleteApprovalById) {
+  }): Promise<{ archivedApprovalId: string; message: string }> {
+    if (!this.repository.archiveApprovalById) {
       throw new AppError({
         statusCode: 500,
-        code: 'APPROVAL_DELETE_UNSUPPORTED',
-        message: 'Approval deletion is not supported.',
+        code: 'APPROVAL_ARCHIVE_UNSUPPORTED',
+        message: 'Approval archiving is not supported.',
       });
     }
-    const deleted = await this.repository.deleteApprovalById({
+    const archived = await this.repository.archiveApprovalById({
       approvalId: params.approvalId,
       adminUserId: params.actor.userId,
+      reason: params.input?.reason,
+      internalNote: params.input?.internalNote,
       requestId: params.meta.requestId,
       ipAddress: params.meta.ipAddress,
       userAgent: params.meta.userAgent,
     });
-    if (!deleted) {
-      throw new NotFoundError('Approval request not found.');
+    if (!archived) {
+      throw new NotFoundError('Approval request not found or already archived.');
     }
     return {
-      deletedApprovalId: params.approvalId,
-      message: 'Approval application record permanently deleted from database.',
+      archivedApprovalId: params.approvalId,
+      message: 'Approval application archived reversibly while preserved in database.',
     };
   }
 
-  async purgeApprovals(params: {
-    query: DeleteApprovalsQuery;
+  async bulkArchiveApprovals(params: {
+    input: BulkArchiveApprovalsInput;
     actor: AuthenticatedActor;
     meta: RequestMetaContext;
-  }): Promise<{ deletedCount: number; message: string }> {
-    if (!this.repository.purgeApprovals) {
+  }): Promise<{ archivedCount: number; message: string }> {
+    if (!this.repository.bulkArchiveApprovals) {
       throw new AppError({
         statusCode: 500,
-        code: 'APPROVAL_DELETE_UNSUPPORTED',
-        message: 'Bulk approval deletion is not supported.',
+        code: 'APPROVAL_ARCHIVE_UNSUPPORTED',
+        message: 'Bulk approval archiving is not supported.',
       });
     }
-    const result = await this.repository.purgeApprovals({
-      status: params.query.status,
+    const result = await this.repository.bulkArchiveApprovals({
+      status: params.input.status,
+      reason: params.input.reason,
       adminUserId: params.actor.userId,
       requestId: params.meta.requestId,
       ipAddress: params.meta.ipAddress,
       userAgent: params.meta.userAgent,
     });
     return {
-      deletedCount: result.deletedCount,
-      message: `Deleted ${result.deletedCount} approval application(s) from database.`,
+      archivedCount: result.archivedCount,
+      message: `Archived ${result.archivedCount} approval application(s) while preserving full history.`,
     };
   }
 
-  async deleteUser(params: {
-    targetUserId: string;
+  async restoreApproval(params: {
+    approvalId: string;
     actor: AuthenticatedActor;
+    input?: RestoreRecordBodyInput;
     meta: RequestMetaContext;
-  }): Promise<{ deletedUserId: string; message: string }> {
-    if (!this.repository.deleteUserPermanently) {
+  }): Promise<{ restoredApprovalId: string; message: string }> {
+    if (!this.repository.restoreApprovalById) {
       throw new AppError({
         statusCode: 500,
-        code: 'USER_DELETE_UNSUPPORTED',
-        message: 'User data deletion is not supported.',
+        code: 'APPROVAL_RESTORE_UNSUPPORTED',
+        message: 'Approval restoration is not supported.',
       });
     }
-    const result = await this.repository.deleteUserPermanently({
+    const outcome = await this.repository.restoreApprovalById({
+      approvalId: params.approvalId,
+      adminUserId: params.actor.userId,
+      internalNote: params.input?.internalNote,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    if (outcome.status === 'NOT_FOUND') {
+      throw new NotFoundError('Archived approval request not found.');
+    }
+    if (outcome.status === 'CONFLICT') {
+      throw new ConflictError(
+        outcome.message ?? 'Cannot restore archived approval request due to active state conflict.',
+      );
+    }
+    return {
+      restoredApprovalId: params.approvalId,
+      message: 'Approval application restored to active administrator records.',
+    };
+  }
+
+  async listArchivedUsers(
+    query: ListArchivedRecordsQuery,
+  ): Promise<PaginatedResult<AdminArchivedUserItem> & { totalPages: number }> {
+    if (!this.repository.listArchivedUsers) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'USER_ARCHIVE_UNSUPPORTED',
+        message: 'Listing archived users is not supported.',
+      });
+    }
+    const result = await this.repository.listArchivedUsers(query);
+    return {
+      ...result,
+      totalPages: Math.max(1, Math.ceil(result.totalCount / result.pageSize)),
+    };
+  }
+
+  async archiveUser(params: {
+    targetUserId: string;
+    actor: AuthenticatedActor;
+    input?: ArchiveRecordBodyInput;
+    meta: RequestMetaContext;
+  }): Promise<{ archivedUserId: string; message: string }> {
+    if (!this.repository.archiveUser) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'USER_ARCHIVE_UNSUPPORTED',
+        message: 'User data archiving is not supported.',
+      });
+    }
+    const result = await this.repository.archiveUser({
       targetUserId: params.targetUserId,
       adminUserId: params.actor.userId,
       adminRole: params.actor.role,
+      reason: params.input?.reason,
+      internalNote: params.input?.internalNote,
       requestId: params.meta.requestId,
       ipAddress: params.meta.ipAddress,
       userAgent: params.meta.userAgent,
@@ -528,15 +602,16 @@ export class AdminService {
     const committed = await this.assertTransitionResult(
       result,
       params.actor,
-      'USER_PURGE_FAILED',
+      'USER_ARCHIVE_FAILED',
       params.targetUserId,
     );
 
     if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
       try {
-        await this.firebaseAuth.deleteUser(committed.targetUser.firebaseUid);
+        await this.firebaseAuth.updateUser(committed.targetUser.firebaseUid, { disabled: true });
+        await this.firebaseAuth.revokeRefreshTokens(committed.targetUser.firebaseUid);
       } catch (error) {
-        logger.warn('Failed deleting Firebase auth user after DB user purge', {
+        logger.warn('Failed disabling Firebase auth user after DB user archive', {
           userId: committed.targetUser.id,
           error: error instanceof Error ? error.message : 'Unknown error',
         });
@@ -544,8 +619,65 @@ export class AdminService {
     }
 
     return {
-      deletedUserId: committed.targetUser.id,
-      message: 'User account and associated data permanently deleted from the database.',
+      archivedUserId: committed.targetUser.id,
+      message:
+        'User account archived reversibly while preserving messages, delivery attempts, recipients, consent logs, and audit history.',
+    };
+  }
+
+  async restoreUser(params: {
+    targetUserId: string;
+    actor: AuthenticatedActor;
+    input?: RestoreRecordBodyInput;
+    meta: RequestMetaContext;
+  }): Promise<{
+    restoredUserId: string;
+    user: Extract<AdminTransitionResult, { status: 'OK' }>['targetUser'];
+    message: string;
+  }> {
+    if (!this.repository.restoreUser) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'USER_RESTORE_UNSUPPORTED',
+        message: 'User restoration is not supported.',
+      });
+    }
+    const result = await this.repository.restoreUser({
+      targetUserId: params.targetUserId,
+      adminUserId: params.actor.userId,
+      internalNote: params.input?.internalNote,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+
+    const committed = await this.assertTransitionResult(
+      result,
+      params.actor,
+      'USER_RESTORE_FAILED',
+      params.targetUserId,
+    );
+
+    if (committed.targetUser.firebaseUid && this.firebaseAuth.isConfigured()) {
+      const keepFirebaseDisabled =
+        committed.targetUser.accountStatus === 'SUSPENDED' ||
+        committed.targetUser.accountStatus === 'REJECTED';
+      try {
+        await this.firebaseAuth.updateUser(committed.targetUser.firebaseUid, {
+          disabled: keepFirebaseDisabled,
+        });
+      } catch (error) {
+        logger.warn('Failed synchronizing Firebase auth state after DB user restore', {
+          userId: committed.targetUser.id,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+      }
+    }
+
+    return {
+      restoredUserId: committed.targetUser.id,
+      user: committed.targetUser,
+      message: `User account restored with preserved status '${committed.targetUser.accountStatus}'.`,
     };
   }
 
@@ -566,58 +698,196 @@ export class AdminService {
     };
   }
 
-  async deleteScheduledMessage(params: {
-    messageId: string;
-    actor: AuthenticatedActor;
-    meta: RequestMetaContext;
-  }): Promise<{ deletedMessageId: string; message: string }> {
-    if (!this.repository.deleteScheduledMessageById) {
+  async listArchivedScheduledMessages(
+    query: ListArchivedRecordsQuery,
+  ): Promise<PaginatedResult<AdminArchivedMessageItem> & { totalPages: number }> {
+    if (!this.repository.listArchivedScheduledMessages) {
       throw new AppError({
         statusCode: 500,
         code: 'ADMIN_MESSAGES_UNSUPPORTED',
-        message: 'Scheduled message deletion is not supported.',
+        message: 'Listing archived scheduled messages is not supported.',
       });
     }
-    const deleted = await this.repository.deleteScheduledMessageById({
-      messageId: params.messageId,
-      adminUserId: params.actor.userId,
-      requestId: params.meta.requestId,
-      ipAddress: params.meta.ipAddress,
-      userAgent: params.meta.userAgent,
-    });
-    if (!deleted) {
-      throw new NotFoundError('Scheduled message record not found.');
-    }
+    const result = await this.repository.listArchivedScheduledMessages(query);
     return {
-      deletedMessageId: params.messageId,
-      message: 'Scheduled message permanently deleted from database.',
+      ...result,
+      totalPages: Math.max(1, Math.ceil(result.totalCount / result.pageSize)),
     };
   }
 
-  async purgeScheduledMessages(params: {
-    query: DeleteAdminMessagesQuery;
+  async archiveScheduledMessage(params: {
+    messageId: string;
     actor: AuthenticatedActor;
+    input?: ArchiveRecordBodyInput;
     meta: RequestMetaContext;
-  }): Promise<{ deletedCount: number; message: string }> {
-    if (!this.repository.purgeScheduledMessages) {
+  }): Promise<{ archivedMessageId: string; message: string }> {
+    if (!this.repository.archiveScheduledMessageById) {
       throw new AppError({
         statusCode: 500,
         code: 'ADMIN_MESSAGES_UNSUPPORTED',
-        message: 'Bulk scheduled message deletion is not supported.',
+        message: 'Scheduled message archiving is not supported.',
       });
     }
-    const result = await this.repository.purgeScheduledMessages({
-      status: params.query.status,
-      userId: params.query.userId,
-      olderThanDays: params.query.olderThanDays,
+    const outcome = await this.repository.archiveScheduledMessageById({
+      messageId: params.messageId,
+      adminUserId: params.actor.userId,
+      reason: params.input?.reason,
+      internalNote: params.input?.internalNote,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    if (outcome.status === 'NOT_FOUND') {
+      throw new NotFoundError('Scheduled message record not found or already archived.');
+    }
+    if (outcome.status === 'CONFLICT') {
+      throw new ConflictError(
+        outcome.message ?? 'Cannot archive scheduled message in its current state.',
+      );
+    }
+    return {
+      archivedMessageId: params.messageId,
+      message:
+        'Scheduled message archived from active view while permanently preserved in database.',
+    };
+  }
+
+  async bulkArchiveScheduledMessages(params: {
+    input: BulkArchiveMessagesInput;
+    actor: AuthenticatedActor;
+    meta: RequestMetaContext;
+  }): Promise<{ archivedCount: number; message: string }> {
+    if (!this.repository.bulkArchiveScheduledMessages) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_MESSAGES_UNSUPPORTED',
+        message: 'Bulk scheduled message archiving is not supported.',
+      });
+    }
+    const result = await this.repository.bulkArchiveScheduledMessages({
+      status: params.input.status,
+      userId: params.input.userId,
+      olderThanDays: params.input.olderThanDays,
+      reason: params.input.reason,
       adminUserId: params.actor.userId,
       requestId: params.meta.requestId,
       ipAddress: params.meta.ipAddress,
       userAgent: params.meta.userAgent,
     });
     return {
-      deletedCount: result.deletedCount,
-      message: `Deleted ${result.deletedCount} scheduled message(s) from database.`,
+      archivedCount: result.archivedCount,
+      message: `Archived ${result.archivedCount} scheduled message(s) while preserving immutable history.`,
+    };
+  }
+
+  async restoreScheduledMessage(params: {
+    messageId: string;
+    actor: AuthenticatedActor;
+    input?: RestoreRecordBodyInput;
+    meta: RequestMetaContext;
+  }): Promise<{ restoredMessageId: string; message: string }> {
+    if (!this.repository.restoreScheduledMessageById) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_MESSAGES_UNSUPPORTED',
+        message: 'Scheduled message restoration is not supported.',
+      });
+    }
+    const outcome = await this.repository.restoreScheduledMessageById({
+      messageId: params.messageId,
+      adminUserId: params.actor.userId,
+      internalNote: params.input?.internalNote,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    if (outcome.status === 'NOT_FOUND') {
+      throw new NotFoundError('Archived scheduled message not found.');
+    }
+    if (outcome.status === 'CONFLICT') {
+      throw new ConflictError(
+        outcome.message ?? 'Cannot restore archived message due to current queue or user state.',
+      );
+    }
+    return {
+      restoredMessageId: params.messageId,
+      message:
+        'Scheduled message restored to active history without triggering duplicate dispatch.',
+    };
+  }
+
+  async listArchivedContacts(
+    query: ListArchivedRecordsQuery,
+  ): Promise<PaginatedResult<AdminArchivedContactItem> & { totalPages: number }> {
+    if (!this.repository.listArchivedContacts) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_CONTACTS_UNSUPPORTED',
+        message: 'Listing archived contacts is not supported.',
+      });
+    }
+    const result = await this.repository.listArchivedContacts(query);
+    return {
+      ...result,
+      totalPages: Math.max(1, Math.ceil(result.totalCount / result.pageSize)),
+    };
+  }
+
+  async archiveContact(params: {
+    contactId: string;
+    actor: AuthenticatedActor;
+    input?: ArchiveRecordBodyInput;
+    meta: RequestMetaContext;
+  }): Promise<{ contact: AdminArchivedContactItem; message: string }> {
+    if (!this.repository.archiveContactById) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_CONTACTS_UNSUPPORTED',
+        message: 'Contact archiving is not supported.',
+      });
+    }
+    const contact = await this.repository.archiveContactById({
+      contactId: params.contactId,
+      adminUserId: params.actor.userId,
+      reason: params.input?.reason,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    if (!contact) {
+      throw new NotFoundError('Contact not found or already archived.');
+    }
+    return {
+      contact,
+      message: 'Contact archived while preserving recipients, messages, and consent history.',
+    };
+  }
+
+  async restoreContact(params: {
+    contactId: string;
+    actor: AuthenticatedActor;
+    meta: RequestMetaContext;
+  }): Promise<{ contact: AdminArchivedContactItem; message: string }> {
+    if (!this.repository.restoreContactById) {
+      throw new AppError({
+        statusCode: 500,
+        code: 'ADMIN_CONTACTS_UNSUPPORTED',
+        message: 'Contact restoration is not supported.',
+      });
+    }
+    const contact = await this.repository.restoreContactById({
+      contactId: params.contactId,
+      adminUserId: params.actor.userId,
+      requestId: params.meta.requestId,
+      ipAddress: params.meta.ipAddress,
+      userAgent: params.meta.userAgent,
+    });
+    if (!contact) {
+      throw new NotFoundError('Archived contact not found.');
+    }
+    return {
+      contact,
+      message: 'Contact restored cleanly with original consent and history preserved.',
     };
   }
 
@@ -662,8 +932,31 @@ export class AdminService {
     fullName: string;
     category: BrevoEmailCategory;
     template: RenderedEmailTemplate;
+    dedupeKey?: string;
+    relatedEntityType?: string;
+    relatedEntityId?: string;
   }): Promise<EmailDeliverySummary> {
     try {
+      if (this.emailSender === defaultBrevoSender && env.DATABASE_URL && env.NODE_ENV !== 'test') {
+        const delivery = await defaultEmailOutboxService.enqueueAndDeliver({
+          userId: params.userId,
+          recipientEmail: params.email,
+          recipientName: params.fullName,
+          category: params.category,
+          subject: params.template.subject,
+          htmlContent: params.template.htmlContent,
+          textContent: params.template.textContent,
+          dedupeKey: params.dedupeKey,
+          relatedEntityType: params.relatedEntityType,
+          relatedEntityId: params.relatedEntityId,
+        });
+        return {
+          status: delivery.status,
+          sent: delivery.status === 'SENT',
+          errorMessage: delivery.errorMessage,
+        };
+      }
+
       const delivery = await this.emailSender.sendEmail({
         toEmail: params.email,
         toName: params.fullName,
@@ -681,6 +974,9 @@ export class AdminService {
           providerMessageId: delivery.messageId,
           status: delivery.status,
           errorMessage: delivery.errorMessage,
+          relatedEntityType: params.relatedEntityType,
+          relatedEntityId: params.relatedEntityId,
+          dedupeKey: params.dedupeKey,
         })
         .catch(() => undefined);
 
@@ -703,6 +999,9 @@ export class AdminService {
           category: params.category,
           status: 'FAILED',
           errorMessage: message,
+          relatedEntityType: params.relatedEntityType,
+          relatedEntityId: params.relatedEntityId,
+          dedupeKey: params.dedupeKey,
         })
         .catch(() => undefined);
 

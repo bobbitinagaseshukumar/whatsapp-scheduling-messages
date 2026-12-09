@@ -3,7 +3,13 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { Badge, Button, Dropdown, Input, Modal, Select, Table } from '../src/components/common';
-import { parseFrontendEnv } from '../src/config/env';
+import {
+  applyRuntimeFirebaseConfig,
+  getResolvedFirebaseClientConfig,
+  hasRuntimeFirebaseConfigOverride,
+  isFirebaseClientConfigured,
+  parseFrontendEnv,
+} from '../src/config/env';
 import { ADMIN_ROUTES, AUTH_ROUTES, PUBLIC_ROUTES, USER_ROUTES } from '../src/constants/routes';
 
 describe('Design System Components', () => {
@@ -104,5 +110,24 @@ describe('Frontend environment & planned route map', () => {
     ).toBeInTheDocument();
     expect(screen.getByText('Frontend Firebase Authentication (Browser SDK)')).toBeInTheDocument();
     expect(screen.getByText('not_configured')).toBeInTheDocument();
+  });
+
+  it('hydrates Firebase Web config at runtime when VITE_FIREBASE_* env vars are absent at build time', () => {
+    expect(hasRuntimeFirebaseConfigOverride()).toBe(false);
+    applyRuntimeFirebaseConfig({
+      apiKey: 'AIzaRuntimePublicKey',
+      projectId: 'runtime-wa-proj',
+    });
+
+    expect(hasRuntimeFirebaseConfigOverride()).toBe(true);
+    expect(isFirebaseClientConfigured(parseFrontendEnv({}))).toBe(true);
+    expect(getResolvedFirebaseClientConfig(parseFrontendEnv({}))).toEqual({
+      apiKey: 'AIzaRuntimePublicKey',
+      authDomain: 'runtime-wa-proj.firebaseapp.com',
+      projectId: 'runtime-wa-proj',
+    });
+
+    applyRuntimeFirebaseConfig(null);
+    expect(hasRuntimeFirebaseConfigOverride()).toBe(false);
   });
 });

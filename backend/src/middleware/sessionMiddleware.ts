@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import { defaultAuthService, type AuthService } from '../services/auth.service';
+import { isAdminRole } from '../types/roles';
 import { ForbiddenError, UnauthorizedError } from '../utils/appError';
 
 export const SESSION_COOKIE_NAME = 'ws_session';
@@ -72,6 +73,13 @@ export function createSessionMiddleware(authService: AuthService = defaultAuthSe
       }
 
       if (bearerResolved) {
+        if (isAdminRole(bearerResolved.actor.role)) {
+          req.authError = new UnauthorizedError(
+            'Administrator OTP verification is required to establish an administrator session.',
+          );
+          next();
+          return;
+        }
         req.actor = bearerResolved.actor;
         next();
         return;

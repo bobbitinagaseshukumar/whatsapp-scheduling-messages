@@ -1,4 +1,4 @@
-import { ArrowLeft, Ban, CheckCircle2, RotateCcw, Trash2, XCircle } from 'lucide-react';
+import { Archive, ArrowLeft, Ban, CheckCircle2, RotateCcw, XCircle } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
@@ -11,7 +11,7 @@ import { ADMIN_ROUTES } from '../../constants/routes';
 import {
   useAdminUserDetails,
   useApproveRegistrationMutation,
-  useDeleteUserMutation,
+  useArchiveUserMutation,
   useReactivateUserMutation,
   useRejectRegistrationMutation,
   useSuspendUserMutation,
@@ -30,7 +30,7 @@ export function AdminUserDetailPage() {
   const rejectMutation = useRejectRegistrationMutation();
   const suspendMutation = useSuspendUserMutation();
   const reactivateMutation = useReactivateUserMutation();
-  const deleteMutation = useDeleteUserMutation();
+  const archiveMutation = useArchiveUserMutation();
 
   usePageMeta({
     title: 'User Account Details — Admin Portal',
@@ -73,7 +73,7 @@ export function AdminUserDetailPage() {
     !isSelf && user.accountStatus === 'PENDING_APPROVAL' && Boolean(user.activePendingApprovalId);
   const canSuspend = !isSelf && user.accountStatus === 'APPROVED' && user.role !== 'SUPER_ADMIN';
   const canReactivate = !isSelf && user.accountStatus === 'SUSPENDED';
-  const canDelete = !isSelf && user.accountStatus !== 'APPROVED' && user.role !== 'SUPER_ADMIN';
+  const canArchive = !isSelf && user.accountStatus !== 'APPROVED' && user.role !== 'SUPER_ADMIN';
 
   const handleConfirmAction = async (payload: { reason?: string; internalNote?: string }) => {
     if (!modalMode) return;
@@ -100,10 +100,14 @@ export function AdminUserDetailPage() {
         userId: user.id,
         internalNote: payload.internalNote,
       });
-    } else if (modalMode === 'delete_user') {
-      await deleteMutation.mutateAsync(user.id);
+    } else if (modalMode === 'archive_user') {
+      await archiveMutation.mutateAsync({
+        userId: user.id,
+        reason: payload.reason,
+        internalNote: payload.internalNote,
+      });
       setModalMode(null);
-      navigate(ADMIN_ROUTES.USERS, { replace: true });
+      navigate(ADMIN_ROUTES.ARCHIVED, { replace: true });
       return;
     }
 
@@ -164,15 +168,15 @@ export function AdminUserDetailPage() {
               Reactivate Account
             </Button>
           )}
-          {canDelete && (
+          {canArchive && (
             <Button
               type="button"
               variant="danger"
               size="sm"
-              leftIcon={<Trash2 className="h-4 w-4" />}
-              onClick={() => setModalMode('delete_user')}
+              leftIcon={<Archive className="h-4 w-4" />}
+              onClick={() => setModalMode('archive_user')}
             >
-              Delete User Data
+              Archive User
             </Button>
           )}
         </div>
@@ -204,6 +208,51 @@ export function AdminUserDetailPage() {
                 <Badge tone={user.emailVerified ? 'success' : 'warning'}>
                   {user.emailVerified ? 'Verified' : 'Pending'}
                 </Badge>
+              </dd>
+            </div>
+            <div className="flex justify-between gap-4 py-2.5">
+              <dt className="text-slate-500">Auth Provider</dt>
+              <dd className="text-navy-900">
+                <Badge tone="neutral">{user.authProvider ?? 'LOCAL'}</Badge>
+                {user.firebaseUid && (
+                  <span className="ml-2 font-mono text-xs text-slate-500">
+                    FB:{user.firebaseUid.slice(0, 10)}...
+                  </span>
+                )}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-4 py-2.5">
+              <dt className="text-slate-500">Phone Number</dt>
+              <dd className="font-mono text-xs text-slate-700">
+                {user.phoneE164 ?? 'Not set'}
+                {user.phoneE164 && (
+                  <span className="ml-2 font-sans">
+                    <Badge tone={user.phoneVerified ? 'success' : 'warning'}>
+                      {user.phoneVerified ? 'Verified' : 'Unverified'}
+                    </Badge>
+                  </span>
+                )}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-4 py-2.5">
+              <dt className="text-slate-500">WhatsApp Connection</dt>
+              <dd className="text-slate-700">
+                {user.whatsappConnectionStatus ? (
+                  <span>
+                    <Badge
+                      tone={user.whatsappConnectionStatus === 'CONNECTED' ? 'success' : 'warning'}
+                    >
+                      {user.whatsappConnectionStatus}
+                    </Badge>
+                    {user.whatsappPhoneNumber && (
+                      <span className="ml-2 font-mono text-xs text-slate-600">
+                        {user.whatsappPhoneNumber}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  'Not connected'
+                )}
               </dd>
             </div>
             <div className="flex justify-between gap-4 py-2.5">
@@ -358,7 +407,7 @@ export function AdminUserDetailPage() {
             rejectMutation.isPending ||
             suspendMutation.isPending ||
             reactivateMutation.isPending ||
-            deleteMutation.isPending
+            archiveMutation.isPending
           }
           onClose={() => setModalMode(null)}
           onConfirm={handleConfirmAction}

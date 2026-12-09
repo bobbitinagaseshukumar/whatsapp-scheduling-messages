@@ -6,18 +6,21 @@ export class ApiClientError extends Error {
   public readonly status: number;
   public readonly code: string;
   public readonly details?: Array<{ field?: string; message: string }>;
+  public readonly requestId?: string;
 
   constructor(options: {
     status: number;
     code: string;
     message: string;
     details?: Array<{ field?: string; message: string }>;
+    requestId?: string;
   }) {
     super(options.message);
     this.name = 'ApiClientError';
     this.status = options.status;
     this.code = options.code;
     this.details = options.details;
+    this.requestId = options.requestId;
   }
 }
 
@@ -47,25 +50,49 @@ export async function apiRequest<T>(
     }
   }
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'include',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    throw new ApiClientError({
+      status: 0,
+      code: 'NETWORK_ERROR',
+      message: 'Unable to reach the server. Please check your internet connection and try again.',
+    });
+  }
 
-  const payload = (await response.json()) as ApiSuccessEnvelope<T> | ApiErrorEnvelope;
+  let payload: ApiSuccessEnvelope<T> | ApiErrorEnvelope | null = null;
+  try {
+    payload = (await response.json()) as ApiSuccessEnvelope<T> | ApiErrorEnvelope;
+  } catch {
+    payload = null;
+  }
 
-  if (!response.ok || !payload.success) {
-    const errorInfo = !payload.success
-      ? payload.error
-      : { code: 'REQUEST_FAILED', message: 'API request failed' };
+  if (!response.ok || !payload || !payload.success) {
+    const responseRequestId = response.headers.get('x-request-id') ?? undefined;
+    const errorInfo =
+      payload && !payload.success
+        ? payload.error
+        : {
+            code: response.status >= 500 ? 'SERVICE_UNAVAILABLE' : 'REQUEST_FAILED',
+            message:
+              response.status >= 500
+                ? 'The authentication server is temporarily unavailable. Please try again shortly.'
+                : 'Request failed. Please try again.',
+            requestId: responseRequestId,
+          };
 
     throw new ApiClientError({
       status: response.status,
       code: errorInfo.code,
       message: errorInfo.message,
       details: errorInfo.details,
+      requestId: errorInfo.requestId ?? responseRequestId,
     });
   }
 

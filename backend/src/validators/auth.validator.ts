@@ -34,7 +34,7 @@ export const registerBodySchema = z
     confirmPassword: z.string().min(1, 'Please confirm your password').optional(),
     firebaseIdToken: z.string().trim().min(20).max(4096).optional(),
     acceptTerms: z.literal(true, {
-      errorMap: () => ({ message: 'You must accept the Terms of Service and Privacy Policy' }),
+      error: 'You must accept the Terms of Service and Privacy Policy',
     }),
   })
   .strict()

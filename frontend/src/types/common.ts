@@ -5,6 +5,15 @@ export type AccountStatus =
 
 export type IntegrationReadiness = 'configured' | 'not_configured';
 
+export interface FirebasePublicWebConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  appId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+}
+
 export interface ApiHealthPayload {
   status: 'ok';
   service: string;
@@ -20,6 +29,11 @@ export interface ApiHealthPayload {
     brevo: IntegrationReadiness;
     metaWhatsapp: IntegrationReadiness;
     n8n: IntegrationReadiness;
+  };
+  authConfig?: {
+    firebaseConfigured: boolean;
+    firebaseProjectId: string | null;
+    firebaseWebConfig?: FirebasePublicWebConfig | null;
   };
 }
 

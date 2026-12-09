@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClientError } from '../api/client';
 import { adminService } from '../services/adminService';
 import type { AdminActionResponse } from '../types/admin';
@@ -29,6 +29,7 @@ export function useAdminApprovals(params: {
   return useQuery({
     queryKey: ['admin', 'approvals', params],
     queryFn: () => adminService.listApprovals(params),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -42,6 +43,7 @@ export function useAdminUsers(params: {
   return useQuery({
     queryKey: ['admin', 'users', params],
     queryFn: () => adminService.listUsers(params),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -63,6 +65,7 @@ export function useAdminAuditLogs(params: {
   return useQuery({
     queryKey: ['admin', 'audit-logs', params],
     queryFn: () => adminService.listAuditLogs(params),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -224,14 +227,24 @@ export function useSetAuditLoggingMutation() {
   });
 }
 
-export function useDeleteAuditLogMutation() {
+export function useArchivedApprovals(params: { search?: string; page: number; pageSize: number }) {
+  return useQuery({
+    queryKey: ['admin', 'approvals', 'archived', params],
+    queryFn: () => adminService.listArchivedApprovals(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useArchiveApprovalMutation() {
   const { csrfToken } = useAuth();
   const { onSuccess, onError } = useNotifyAdminStorageMutation();
 
   return useMutation({
-    mutationFn: (logId: string) =>
-      adminService.deleteAuditLog({
-        logId,
+    mutationFn: (vars: { approvalId: string; reason?: string; internalNote?: string }) =>
+      adminService.archiveApproval({
+        approvalId: vars.approvalId,
+        reason: vars.reason,
+        internalNote: vars.internalNote,
         csrfToken: csrfToken ?? undefined,
       }),
     onSuccess,
@@ -239,14 +252,18 @@ export function useDeleteAuditLogMutation() {
   });
 }
 
-export function usePurgeAuditLogsMutation() {
+export function useBulkArchiveApprovalsMutation() {
   const { csrfToken } = useAuth();
   const { onSuccess, onError } = useNotifyAdminStorageMutation();
 
   return useMutation({
-    mutationFn: (vars: { action?: string; olderThanDays?: number }) =>
-      adminService.purgeAuditLogs({
-        ...vars,
+    mutationFn: (vars: {
+      status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL';
+      reason?: string;
+    }) =>
+      adminService.bulkArchiveApprovals({
+        status: vars.status,
+        reason: vars.reason,
         csrfToken: csrfToken ?? undefined,
       }),
     onSuccess,
@@ -254,14 +271,15 @@ export function usePurgeAuditLogsMutation() {
   });
 }
 
-export function useDeleteApprovalMutation() {
+export function useRestoreApprovalMutation() {
   const { csrfToken } = useAuth();
   const { onSuccess, onError } = useNotifyAdminStorageMutation();
 
   return useMutation({
-    mutationFn: (approvalId: string) =>
-      adminService.deleteApproval({
-        approvalId,
+    mutationFn: (vars: { approvalId: string; internalNote?: string }) =>
+      adminService.restoreApproval({
+        approvalId: vars.approvalId,
+        internalNote: vars.internalNote,
         csrfToken: csrfToken ?? undefined,
       }),
     onSuccess,
@@ -269,14 +287,24 @@ export function useDeleteApprovalMutation() {
   });
 }
 
-export function usePurgeApprovalsMutation() {
+export function useArchivedUsers(params: { search?: string; page: number; pageSize: number }) {
+  return useQuery({
+    queryKey: ['admin', 'users', 'archived', params],
+    queryFn: () => adminService.listArchivedUsers(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useArchiveUserMutation() {
   const { csrfToken } = useAuth();
   const { onSuccess, onError } = useNotifyAdminStorageMutation();
 
   return useMutation({
-    mutationFn: (status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVIEWED' | 'ALL') =>
-      adminService.purgeApprovals({
-        status,
+    mutationFn: (vars: { userId: string; reason?: string; internalNote?: string }) =>
+      adminService.archiveUser({
+        userId: vars.userId,
+        reason: vars.reason,
+        internalNote: vars.internalNote,
         csrfToken: csrfToken ?? undefined,
       }),
     onSuccess,
@@ -284,14 +312,15 @@ export function usePurgeApprovalsMutation() {
   });
 }
 
-export function useDeleteUserMutation() {
+export function useRestoreUserMutation() {
   const { csrfToken } = useAuth();
   const { onSuccess, onError } = useNotifyAdminStorageMutation();
 
   return useMutation({
-    mutationFn: (userId: string) =>
-      adminService.deleteUser({
-        userId,
+    mutationFn: (vars: { userId: string; internalNote?: string }) =>
+      adminService.restoreUser({
+        userId: vars.userId,
+        internalNote: vars.internalNote,
         csrfToken: csrfToken ?? undefined,
       }),
     onSuccess,
@@ -309,17 +338,32 @@ export function useAdminMessages(params: {
   return useQuery({
     queryKey: ['admin', 'messages', params],
     queryFn: () => adminService.listMessages(params),
+    placeholderData: keepPreviousData,
   });
 }
 
-export function useDeleteAdminMessageMutation() {
+export function useArchivedAdminMessages(params: {
+  search?: string;
+  page: number;
+  pageSize: number;
+}) {
+  return useQuery({
+    queryKey: ['admin', 'messages', 'archived', params],
+    queryFn: () => adminService.listArchivedMessages(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useArchiveAdminMessageMutation() {
   const { csrfToken } = useAuth();
   const { onSuccess, onError } = useNotifyAdminStorageMutation();
 
   return useMutation({
-    mutationFn: (messageId: string) =>
-      adminService.deleteMessage({
-        messageId,
+    mutationFn: (vars: { messageId: string; reason?: string; internalNote?: string }) =>
+      adminService.archiveMessage({
+        messageId: vars.messageId,
+        reason: vars.reason,
+        internalNote: vars.internalNote,
         csrfToken: csrfToken ?? undefined,
       }),
     onSuccess,
@@ -327,17 +371,95 @@ export function useDeleteAdminMessageMutation() {
   });
 }
 
-export function usePurgeAdminMessagesMutation() {
+export function useBulkArchiveAdminMessagesMutation() {
   const { csrfToken } = useAuth();
   const { onSuccess, onError } = useNotifyAdminStorageMutation();
 
   return useMutation({
-    mutationFn: (vars: { status?: string; userId?: string; olderThanDays?: number }) =>
-      adminService.purgeMessages({
+    mutationFn: (vars: {
+      status?: string;
+      userId?: string;
+      olderThanDays?: number;
+      reason?: string;
+    }) =>
+      adminService.bulkArchiveMessages({
         ...vars,
         csrfToken: csrfToken ?? undefined,
       }),
     onSuccess,
     onError,
+  });
+}
+
+export function useRestoreAdminMessageMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (vars: { messageId: string; internalNote?: string }) =>
+      adminService.restoreMessage({
+        messageId: vars.messageId,
+        internalNote: vars.internalNote,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function useArchivedAdminContacts(params: {
+  search?: string;
+  page: number;
+  pageSize: number;
+}) {
+  return useQuery({
+    queryKey: ['admin', 'contacts', 'archived', params],
+    queryFn: () => adminService.listArchivedContacts(params),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useArchiveAdminContactMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (vars: { contactId: string; reason?: string }) =>
+      adminService.archiveContact({
+        contactId: vars.contactId,
+        reason: vars.reason,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function useRestoreAdminContactMutation() {
+  const { csrfToken } = useAuth();
+  const { onSuccess, onError } = useNotifyAdminStorageMutation();
+
+  return useMutation({
+    mutationFn: (contactId: string) =>
+      adminService.restoreContact({
+        contactId,
+        csrfToken: csrfToken ?? undefined,
+      }),
+    onSuccess,
+    onError,
+  });
+}
+
+export function useAdminNotifications(params: {
+  status?: 'ALL' | 'SENT' | 'FAILED' | 'NOT_CONFIGURED';
+  category?: string;
+  search?: string;
+  page: number;
+  pageSize: number;
+}) {
+  return useQuery({
+    queryKey: ['admin', 'notifications', params],
+    queryFn: () => adminService.listNotifications(params),
+    placeholderData: keepPreviousData,
   });
 }
